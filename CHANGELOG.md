@@ -2,7 +2,28 @@
 
 ## UNRELEASED
 
-- **Add: register model ids a gateway or router serves (`models.json`)** — the picker is pi-ai's anthropic catalog, so an endpoint that serves other ids (a proxy behind `ANTHROPIC_BASE_URL`) offered nothing selectable. Add entries under `providers["claude-bridge"].models` in `~/.pi/agent/models.json`; they register after the catalog. Give each entry `api` and `baseUrl` set to `claude-bridge` (at provider or model level). Catalog ids keep the catalog's metadata and 1M policy; additive models keep their declared window and token limit, and the bridge never applies its `[1m]` rewrite to them.
+- **Add: register model ids a gateway or router serves (`models.json`)** — Add entries under `providers["claude-bridge"].models` in `~/.pi/agent/models.json`; they register after the catalog. Give each entry `api` and `baseUrl` set to `claude-bridge` (at provider or model level). Catalog ids keep the catalog's metadata and 1M policy; additive models keep their declared window and token limit, and the bridge never applies its `[1m]` rewrite to them.
+
+## 0.13.1 — 2026-11-27
+
+- **Fix: preserve parent UI when headless subagents start (#292)** — Rate-limit warnings and other bridge notices still reach the parent session. Thanks @leierx.
+- **Fix: rate-limit headers carry utilization for overage and warning-only events (#275)** — When Claude Code's event has no per-window table, its own window's utilization and reset fill the `anthropic-ratelimit-unified-*` headers. Thanks @Ribelio.
+- **Fix: tool call arguments now stream as deltas arrive (#294)** — Partial tool call JSON is parsed incrementally instead of waiting for a complete JSON object, so pi tool renderers show paths, commands and previews while streaming. Thanks @dandjo.
+- **Fix: no stray `"No response requested."` reply when resuming after a tool result (#274)** — Applies to the bundled Claude Code after mid-turn compaction or restart. Thanks @steve-wecompare, @ricardofelixb, @georgeharker and @alfred-marketingagranel.
+
+## 0.13.0 — 2026-11-16
+
+- **Add: new system prompt handling including option to suppress Claude Code system prompt (#112, #185)** — The bridge appends pi's prompt to Claude Code's preset as pi renders it (tools, rules, docs and context files included) instead of just selected parts. Set `provider.systemPromptPreset: false` to send pi's prompt alone, without Claude Code's preset. These changes simplify the code and remove a whole category of bugs: #71, #72, #153, #158, #178, #247, #249. Thanks @iamhucong and @jmtoepperwien.
+- **Fix: tool calls rejected by Claude Code no longer hang the turn (#218)** — We now fail the turn if a tool call is rejected (e.g. because Claude Code permission hook blocked). Running tools are not canceled or undone. Unknown and wrong-case tool names are intentionally ignored so CC can retry itself. If CC sends invalid arguments it can now require a new user prompt to continue. Thanks @sonSunnoi.
+- **Add: Claude Mythos 5.2 and 5.1 with 1M context (#259)** — pi-ai doesn't list these access-gated models, so the bridge now adds them, cloned from the Fable releases they shipped beside. Measured at 1M on Max. Listed last in `/model`; requests fail on accounts without Mythos access. Thanks @borski.
+
+## 0.12.0 — 2026-11-10
+
+- **Add: Claude Fable 5.2 with 1M context** — Agent SDK bumped to 0.3.321 (Claude Code 2.1.321), which knows Fable 5.2; AskClaude's too.
+- **Bump: require pi ≥1.5.1** — Also for AskClaude.
+- **Remove: the system prompt guard** — pi 1.5's prompt no longer trips Anthropic's third-party billing check.
+- **Add: warn when an extension's per-request message keeps rewriting the prompt cache (#246)** — A message added to every request but never saved (for example from a `context` hook, as pi-todo-rail does) makes each request rewrite the whole cache; the bridge now says so once, quoting the message.
+- **Add: warn when Extra Usage is billed with plan limits left** — Claude Code's `overageInUse` without a reached plan limit, or an "out of extra usage" error with none, now points at the system prompt.
 
 ## 0.11.0 — 2026-11-06
 - **Breaking: AskClaude moved to its own package** — Run `pi install npm:pi-claude-bridge-askclaude` if you want to keep using the AskClaude tool.

@@ -11,8 +11,7 @@
 // as soon as the message they care about arrives. Run the whole file on every
 // @anthropic-ai/claude-agent-sdk or Claude Code bump.
 //
-// Verified against: SDK 0.3.308 / Claude Code 2.1.308. package.json declares
-// ^0.3.308 and package-lock.json resolves 0.3.308.
+// Verified against: SDK 0.3.321 / Claude Code 2.1.321. package.json pins 0.3.321.
 //
 // Assumptions that are NOT covered here, and why:
 //   - DISABLE_AUTO_COMPACT=1 stops CC-side autocompaction. Provoking it needs a
@@ -40,7 +39,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { createSession, deleteSession, getProjectDir, openSession, repairToolPairing } from "cc-session-io";
 
 const CWD = process.cwd();
-const MODEL = "claude-haiku-4-5";
+const MODEL = "claude-haiku-5-5";
 // Claude Code's own extension to the MCP tools/call params, not part of the MCP
 // spec. Set in claude-code-rip src/services/mcp/client.ts. src/mcp-server.ts
 // throws when it is absent, so this key is load-bearing for every tool call.
@@ -200,7 +199,7 @@ test("is_error can be true on a result whose subtype is still success", { timeou
 	const streamEventTypes = [];
 	try {
 		for await (const message of query({
-			prompt: `Summarize this in one word:\n${"banana ".repeat(220_000)}`,
+			prompt: `Summarize this in one word:\n${"banana ".repeat(1_100_000)}`,
 			options: providerOptions({ maxTurns: 1, persistSession: false, includePartialMessages: true }),
 		})) {
 			if (message.type === "stream_event") streamEventTypes.push(message.event?.type);
@@ -282,7 +281,8 @@ test("message_delta usage carries thinking tokens nested under output_tokens_det
 	// fails here instead of going quiet again.
 	const deltaUsages = [];
 	for await (const message of query({
-		prompt: "Think briefly about what 17 * 23 is, then state just the number.",
+		// Hard enough that adaptive thinking doesn't skip it; 17 * 23 gets no thinking.
+		prompt: "How many positive integers below 1000 are divisible by 3 or 5 but not by 7? Reply with just the number.",
 		options: providerOptions({ includePartialMessages: true, effort: "medium", maxTurns: 1, persistSession: false }),
 	})) {
 		if (message.type === "stream_event" && message.event?.type === "message_delta" && message.event.usage) {
@@ -721,10 +721,10 @@ test("a steer replayed after a completed turn has its own user record after that
 	}
 });
 
-test("a turn's opening input containing <task-notification> is recorded under its UUID but never replayed", { timeout: 120_000 }, async () => {
-	// Both the query's prompt and a late steer CC runs as a later turn. The bridge
-	// acknowledges each at its turn's first output instead (tapRecording), or the
-	// pending steer would hold stdin open forever.
+test("a turn's opening input containing <task-notification> is recorded under its UUID and replayed", { timeout: 120_000 }, async () => {
+	// Both the query's prompt and a late steer CC runs as a later turn. CC 2.1.308
+	// replayed neither, so tapRecording also acknowledges each at its turn's first
+	// output, or the pending steer would hold stdin open forever.
 	const requests = [];
 	const api = await stubApi(requests);
 	const cwd = mkdtempSync(join(tmpdir(), "cc-tag-input-"));
@@ -753,7 +753,7 @@ test("a turn's opening input containing <task-notification> is recorded under it
 			if (message.type === "result" && ++results === 1) release();
 		}
 		assert.equal(results, 2, "both turns must complete");
-		assert.ok(!messages.some((m) => m.type === "user" && m.isReplay && uuids.includes(m.uuid)), "CC replayed input holding <task-notification>; the first-output acknowledgement is no longer needed");
+		assert.ok(uuids.every((uuid) => messages.some((m) => m.type === "user" && m.isReplay && m.uuid === uuid)), "CC stopped replaying input holding <task-notification>; keep tapRecording's first-output fallback");
 		const session = openSession({ sessionId, projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR });
 		const at = (uuid) => session.records.findIndex((r) => r.uuid === uuid);
 		const split = messages.findIndex((m) => m.type === "result");
@@ -1123,6 +1123,73 @@ test("CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS=1 stops CC resuming a turn 
 	} finally {
 		api.close();
 		for (const id of sessionIds) deleteSession(id, cwd, process.env.CLAUDE_CONFIG_DIR);
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("resuming an inline prompt after a tool result preserves images without a synthetic reply (#274)", { timeout: 10_000 }, async () => {
+	const filler = "No response requested.";
+	const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+	const cwd = mkdtempSync(join(tmpdir(), "cc-resume-274-contract-"));
+	const content = [{ type: "text", text: "INLINE-PROMPT-274" }, { type: "image", source: { type: "base64", media_type: "image/png", data: tinyPng } }];
+	async function run(inline) {
+		const requests = [];
+		const api = await stubApi(requests);
+		const session = createSession({ projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR, model: MODEL });
+		let q, finish;
+		try {
+			session.addUserMessage("Read marker.");
+			session.addAssistantMessage([{ type: "tool_use", id: "toolu_274", name: "mcp__custom-tools__read", input: {} }]);
+			session.addToolResultBlocks([{ type: "tool_result", tool_use_id: "toolu_274", content: "MARKER_OK" }]);
+			const uuid = inline ? session.addUserMessage(content) : randomUUID();
+			session.save();
+
+			const done = new Promise((resolve) => { finish = resolve; });
+			async function* input() {
+				if (!inline) yield { type: "user", message: { role: "user", content }, parent_tool_use_id: null, uuid };
+				await done;
+			}
+			q = query({
+				prompt: input(),
+				options: providerOptions({
+					cwd, resume: session.sessionId, maxTurns: 1,
+					extraArgs: { "strict-mcp-config": null, "replay-user-messages": null },
+					env: {
+						...process.env,
+						ANTHROPIC_BASE_URL: api.url,
+						ENABLE_CLAUDEAI_MCP_SERVERS: "0",
+						DISABLE_AUTO_COMPACT: "1",
+						CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+						CLAUDE_CODE_RESUME_INTERRUPTED_TURN: inline ? "1" : "",
+						CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: inline ? "0" : "1",
+					},
+				}),
+			});
+			let replayed = false;
+			for await (const msg of q) {
+				if (msg.type === "user" && msg.isReplay && msg.uuid === uuid) replayed = true;
+				if (msg.type === "result") finish();
+			}
+			assert.equal(requests.length, 1);
+			return { replayed, messages: JSON.stringify(requests[0].messages), disk: readFileSync(session.jsonlPath, "utf8") };
+		} finally {
+			finish?.();
+			q?.close();
+			api.close();
+			deleteSession(session.sessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
+		}
+	}
+	try {
+		const control = await run(false);
+		assert.ok(control.messages.includes(filler), "the stdin prompt did not trigger the filler");
+		const inline = await run(true);
+		assert.ok(!inline.messages.includes(filler) && !inline.disk.includes(filler), "Claude Code inserted a synthetic reply");
+		assert.ok(inline.messages.includes("MARKER_OK") && inline.messages.includes("INLINE-PROMPT-274") && inline.messages.includes(tinyPng));
+		assert.ok(inline.replayed, "Claude Code did not replay the written prompt UUID");
+		const users = inline.disk.trim().split("\n").map(JSON.parse).filter((r) =>
+			r.type === "user" && JSON.stringify(r.message.content).includes("INLINE-PROMPT-274"));
+		assert.equal(users.length, 1, "the inline prompt must appear exactly once");
+	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 	}
 });

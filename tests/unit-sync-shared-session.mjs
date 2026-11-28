@@ -68,6 +68,25 @@ describe("digest session decisions", () => {
 		assert.deepEqual(synced.recorded.digests, digestMessages(rewrite));
 		assert.deepEqual(readFileSync(session.jsonlPath), before);
 	});
+	it("an inline prompt tail prefix-writes priors plus the trailing user prompt without adding it to recorded (#274)", () => {
+		const priors = [user("read"), calls("A"), result("A")];
+		const { session } = seed(priors);
+		const synced = __test.syncSharedSession([...priors, user("follow up")], cwd, new Map(), "sonnet", "pi", undefined, "", "follow up");
+		assert.notEqual(synced.sessionId, session.sessionId);
+		assert.equal(synced.forkAt, undefined);
+		assert.ok(synced.inlinePromptUuid);
+		assert.deepEqual(synced.recorded.digests, digestMessages(priors), "recorded covers priors only; LiveRecording tracks the inline prompt");
+		const records = readFileSync(getSessionPath(synced.sessionId, cwd, process.env.CLAUDE_CONFIG_DIR), "utf8").trim().split("\n").map(JSON.parse)
+			.filter((r) => r.type === "user" || r.type === "assistant");
+		assert.equal(records.at(-1).uuid, synced.inlinePromptUuid);
+		assert.equal(records.at(-1).message.content, "follow up");
+		assert.equal(records.at(-2).message.content[0].type, "tool_result");
+	});
+	it("does not inline after an unmatched tool result is dropped and leaves an assistant tail", () => {
+		const messages = [user("read"), say("answer"), result("unmatched"), user("follow up")];
+		const synced = __test.syncSharedSession(messages, cwd, new Map(), "sonnet", "pi", undefined, "", "follow up");
+		assert.equal(synced.inlinePromptUuid, undefined);
+	});
 	it("model changes rotate even for equal history", () => {
 		const priors = [user("hi"), say("hello")];
 		const { session } = seed(priors);
@@ -75,7 +94,7 @@ describe("digest session decisions", () => {
 		assert.notEqual(synced.sessionId, session.sessionId);
 		assert.equal(__test.getSharedSession("pi").model, "sonnet", "the prior state stays until live progress");
 	});
-	it("a changed system prompt append imports pi's history; an unchanged one resumes", () => {
+	it("a changed system prompt imports pi's history; an unchanged one resumes", () => {
 		const priors = [user("hi"), say("hello")];
 		const { session } = seed(priors, { promptDigest: "p1" });
 		const next = [...priors, user("next")];
@@ -250,5 +269,47 @@ describe("actual import recording", () => {
 	it("rejects absent/misaligned arrays and invalid nullable boundaries", () => {
 		for (const state of [{}, { digests: [], uuids: [] }, { digests: ["d"], uuids: [], cuttable: [] }, { digests: ["d"], uuids: [null], cuttable: [true] }, { digests: ["d"], uuids: [""], cuttable: [false] }]) assert.throws(() => compareHistory([], state));
 		assert.deepEqual(copyRecording(), { digests: [], uuids: [], cuttable: [] });
+	});
+});
+
+describe("messages pi never keeps (#246)", () => {
+	// Each request ends with the trailing user messages it sends; the next request's history says whether pi kept them.
+	function notices(requests) {
+		const seen = [];
+		__test.setPiUI({ notify: (message) => seen.push(message) });
+		for (const messages of requests) __test.noticeDroppedTurn("pi", messages);
+		return seen;
+	}
+	it("warns once when a message appended to every request never stays in history", () => {
+		const todo = user("Current todo: #1 read files (0/3 done).");
+		const history = [user("go")];
+		const requests = [];
+		for (const id of ["a", "b", "c", "d", "e"]) {
+			requests.push([...history, todo]);
+			history.push(calls(id), result(id));
+		}
+		const seen = notices(requests);
+		assert.equal(seen.length, 1);
+		assert.match(seen[0], /"Current todo: #1 read files \(0\/3 done\)\."/);
+	});
+	it("retries neither reset the dropped-message streak nor repeat its warning", () => {
+		const seen = [];
+		__test.setPiUI({ notify: (message) => seen.push(message) });
+		const history = [user("go")];
+		for (const [i, id] of ["a", "b", "c", "d", "e"].entries()) {
+			const request = [...history, user("Current todo: read files")];
+			for (const attempt of ["initial", "retry"]) {
+				__test.noticeDroppedTurn("pi", request);
+				assert.equal(seen.length, i < 3 ? 0 : 1, `request ${id}, ${attempt}`);
+			}
+			history.push(calls(id), result(id));
+		}
+	});
+	it("stays quiet when pi keeps prompts and steers, and on retries", () => {
+		const turn1 = [user("go")];
+		const turn2 = [...turn1, calls("a"), result("a"), user("steer")];
+		const turn3 = [...turn2, calls("b"), result("b")];
+		const turn4 = [...turn3, say("done"), user("next")];
+		assert.deepEqual(notices([turn1, turn2, turn2, turn3, turn4, turn4]), []);
 	});
 });
