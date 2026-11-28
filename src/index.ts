@@ -1404,10 +1404,10 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 		// drop the abandoned partial blocks (unsigned thinking, a tool call CC will never
 		// dispatch) the way the fallback path below would.
 		if (c.turnSawStreamEvent && c.turnStreamOpen) dropAbandonedStreamBlocks(c, "synthetic failure report");
-		debug(`processAssistantMessage: <synthetic> message, keeping ${assistantMsg.content.length} block(s) off the stream`);
-		for (const block of assistantMsg.content) {
-			if (block.type === "text" && block.text) c.turnBlocks.push({ type: "text", text: block.text });
-			else debug("processAssistantMessage: unhandled <synthetic> block type", block.type);
+		debug(`processAssistantMessage: <synthetic> message, keeping ${assistantMsg.content.length} block(s) off stream and content`);
+		if (c.turnOutput && !c.turnOutput.errorMessage) {
+			const textBlock = assistantMsg.content?.find((b: any) => b.type === "text" && b.text);
+			if (textBlock) c.turnOutput.errorMessage = textBlock.text;
 		}
 		if (assistantMsg.usage && c.turnOutput) recordUsage(c.turnOutput, assistantMsg.usage, model);
 		return;

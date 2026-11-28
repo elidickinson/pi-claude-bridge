@@ -127,9 +127,8 @@ describe("error results", () => {
 			{ type: "assistant", message: { model: "<synthetic>", content: [{ type: "text", text: errorResult.result }] } },
 			errorResult,
 		]);
-
-		const texts = c.turnOutput.content.filter((b) => b.type === "text");
-		assert.deepStrictEqual(texts.map((b) => b.text), [errorResult.result]);
+		assert.deepStrictEqual(c.turnOutput.content, []);
+		assert.strictEqual(c.turnOutput.errorMessage, errorResult.result);
 	});
 
 	// A consumer that fails over only before output commits, such as
@@ -154,10 +153,10 @@ describe("error results", () => {
 		);
 		assert.strictEqual(stream.events.at(-2).type, "error");
 		assert.strictEqual(stream.events.at(-2).error.errorMessage, errorResult.result);
-		// The wording still reaches pi's transcript as the failed turn's content.
-		assert.deepStrictEqual(c.turnOutput.content, [{ type: "text", text: errorResult.result }]);
+		// Content stays empty so omp TurnRecovery allows model fallback.
+		assert.deepStrictEqual(c.turnOutput.content, []);
+		assert.strictEqual(c.turnOutput.errorMessage, errorResult.result);
 	});
-
 	// A stalled stream whose non-streaming retry also fails: the synthetic failure
 	// report arrives while the dead stream's partial blocks (unsigned thinking, a tool
 	// call CC will never dispatch) are still open. The report must drop them the same
@@ -178,8 +177,8 @@ describe("error results", () => {
 			{ type: "assistant", message: { model: "<synthetic>", content: [{ type: "text", text: errorResult.result }] } },
 			errorResult,
 		]);
-
-		assert.deepStrictEqual(c.turnOutput.content, [{ type: "text", text: errorResult.result }]);
+		assert.deepStrictEqual(c.turnOutput.content, []);
+		assert.strictEqual(c.turnOutput.errorMessage, errorResult.result);
 		assert.strictEqual(c.turnSawToolCall, false);
 		assert.strictEqual(c.turnStreamOpen, false);
 	});

@@ -4,7 +4,7 @@
 # subscription usage delta and token metrics.
 #
 # One-off diagnostic — not part of the regular test suite.
-# Requires: Claude Code OAuth credentials in macOS keychain, pi CLI, claude CLI.
+# Requires: Claude Code OAuth credentials (macOS keychain or ~/.claude/.credentials.json), pi CLI, claude CLI, jq.
 # Rate limit: the usage endpoint is aggressively limited — don't run repeatedly.
 #
 # Usage: tests/usage-test.sh [model] [turns]
@@ -24,9 +24,15 @@ trap kill_descendants EXIT
 
 # --- OAuth token from keychain ---
 
-TOKEN=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null \
+CREDS_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json"
+if command -v security >/dev/null 2>&1; then
+  CREDS_JSON=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null)
+elif [ -r "$CREDS_FILE" ]; then
+  CREDS_JSON=$(cat "$CREDS_FILE")
+fi
+TOKEN=$(echo "$CREDS_JSON" \
   | python3 -c "import sys,json; print(json.load(sys.stdin)['claudeAiOauth']['accessToken'])" 2>/dev/null) \
-  || { echo "FAIL: Could not extract OAuth token from keychain"; exit 1; }
+  || { echo "FAIL: Could not extract OAuth token from keychain or $CREDS_FILE"; exit 1; }
 
 get_usage() {
   curl -sf \
