@@ -12,6 +12,8 @@ import { join } from "path";
 export interface Config {
 	/** Removed: AskClaude is its own package. Read only to warn whoever still has it enabled. */
 	askClaude?: { enabled?: boolean };
+	/** false stops the "X% used" notices, e.g. for a footer that shows usage from after_provider_response. "Rate limit reached" still shows. */
+	planUsageWarnings?: boolean;
 	/** Low-level Claude Agent SDK plumbing. Most users won't need these. */
 	provider?: {
 		strictMcpConfig?: boolean;
@@ -63,5 +65,5 @@ export function loadConfig(): Config {
 	const provider = { ...global.provider };
 	if (preset === undefined || preset === "claude_code") provider.systemPromptPreset = "claude_code";
 	else delete provider.systemPromptPreset;
-	return { askClaude: global.askClaude, provider };
+	return { askClaude: global.askClaude, planUsageWarnings: global.planUsageWarnings !== false, provider };
 }
