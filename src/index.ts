@@ -52,6 +52,7 @@ const ACTIVE_STREAM_SIMPLE_KEY = Symbol.for("claude-bridge:activeStreamSimple");
 // MODELS is buildModels(getModels("anthropic")) — projection kept in models.js.
 const MODELS = buildModels(getModels("anthropic"));
 let providerSettings: NonNullable<Config["provider"]> = {};
+let planUsageWarnings = true;
 let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false };
 
 // --- Session persistence ---
@@ -714,6 +715,9 @@ export const __test = {
 	},
 	setPiUI(ui: ExtensionUIContext | null) {
 		piUI = ui;
+	},
+	setPlanUsageWarnings(on: boolean) {
+		planUsageWarnings = on;
 	},
 	resetAskClaudeWarning() {
 		askClaudeWarningShown = false;
@@ -1559,7 +1563,7 @@ async function consumeQuery(
 				// Back under the threshold (window reset) — re-arm the warning dedupe.
 				queryCtx.lastRateLimitWarnStep = null;
 				queryCtx.lastRateLimitWarnThreshold = undefined;
-			} else if (info?.status === "allowed_warning") {
+			} else if (info?.status === "allowed_warning" && planUsageWarnings) {
 				// utilization is a fraction (0..1); allowed_warning fires once it crosses surpassedThreshold.
 				const percent = Math.round((info.utilization ?? 0) * 100);
 				// The SDK emits one event per request, so only re-notify when the level
@@ -2271,6 +2275,7 @@ export default function (pi: ExtensionAPI) {
 	debug(`bridge: version=${BRIDGE_VERSION} sdk=${packageVersion("@anthropic-ai/claude-agent-sdk")} pi=${PI_VERSION}`);
 	debug("loadConfig:", JSON.stringify(config));
 	providerSettings = config.provider ?? {};
+	planUsageWarnings = config.planUsageWarnings !== false;
 	// Opus 4.6 and Sonnet 4.6 need these settings to know if they're eligible for 1M context
 	// Validate at the boundary: a non-array here would throw inside every
 	// claudeCodeModelId call and brick the extension at activation.

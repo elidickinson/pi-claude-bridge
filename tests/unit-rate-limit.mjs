@@ -166,6 +166,30 @@ describe("consumeQuery forwarding rate_limit_event", () => {
 		assert.match(notices[0], /rate limit reached/);
 	});
 
+	it("planUsageWarnings: false drops the usage warnings but keeps the limit-reached notice", async () => {
+		const event = (rate_limit_info) => ({ type: "rate_limit_event", rate_limit_info });
+		const nearing = event({ status: "allowed_warning", rateLimitType: "seven_day", utilization: 0.81, surpassedThreshold: 0.75 });
+		const reached = event({ status: "rejected", resetsAt: 1791580200, rateLimitType: "seven_day", overageStatus: "rejected", isUsingOverage: false });
+		const noticesWith = async (on) => {
+			const notices = [];
+			__test.setPiUI({ notify: (message) => notices.push(message) });
+			__test.setPlanUsageWarnings(on);
+			try {
+				await replay([nearing, reached], () => {});
+			} finally {
+				__test.setPiUI(null);
+				__test.setPlanUsageWarnings(true);
+			}
+			return notices;
+		};
+
+		const defaults = await noticesWith(true);
+		assert.ok(defaults.some((n) => n.includes("81% used")), defaults.join("\n"));
+		const quiet = await noticesWith(false);
+		assert.ok(!quiet.some((n) => n.includes("% used")), quiet.join("\n"));
+		assert.ok(quiet.some((n) => n.includes("rate limit reached")), quiet.join("\n"));
+	});
+
 	it("finishes the turn when onResponse throws", async () => {
 		const c = await replay(fixture("text"), () => { throw new Error("consumer bug"); });
 

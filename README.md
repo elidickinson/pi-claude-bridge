@@ -72,6 +72,10 @@ Create `~/.pi/agent/claude-bridge.json`
 - `plan` - set to `"max"` on a Max (or Team Premium/Enterprise) plan to run Opus 4.6 with 1M context (default `"pro"`).
 - `longContextExtraUsage` - set to `true` to run Opus 4.6 (on Pro) and Sonnet 4.6 with 1M context, billed through Extra Usage.
 
+### Notices
+
+- `planUsageWarnings` - set to `false` to stop the "Claude rate limit warning: X% used" notices, for example when a footer extension shows plan usage (see [Plan usage for footers and quota extensions](#plan-usage-for-footers-and-quota-extensions)). The "rate limit reached" notice still shows. Top-level key, not under `provider`.
+
 ### Model overrides
 
 pi's `modelOverrides` in `~/.pi/agent/models.json` do not work correctly with pi-claude-bridge; they only apply to pi-side settings like compaction threshold. Overriding `contextWindow` or other fields requires editing `src/models.ts` directly. To pin a model to 200K, use `provider.forceTwoHundredK` instead.

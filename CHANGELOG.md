@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Add: `planUsageWarnings` setting** — Set it to `false` in `claude-bridge.json` to stop the "X% used" notices when a footer already shows plan usage; the "rate limit reached" notice still shows.
+
 ## 0.13.1 — 2026-11-27
 
 - **Fix: preserve parent UI when headless subagents start (#292)** — Rate-limit warnings and other bridge notices still reach the parent session. Thanks @leierx.
