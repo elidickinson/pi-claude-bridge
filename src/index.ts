@@ -687,11 +687,7 @@ function syncSharedSession(
 	let inlinePromptUuid: string | undefined;
 	if (mayInline) {
 		const tail = [...prefix, ...session.records].reverse().find((r) => r.type === "user" || r.type === "assistant");
-		if (tail?.type === "user") {
-			inlinePromptUuid = session.addUserMessage(inlinePrompt);
-			// An inherited checkpoint can make CC resume a different branch and skip the inline prompt (#297).
-			prefix = prefix.filter((r) => r.type !== "last-prompt");
-		}
+		if (tail?.type === "user") inlinePromptUuid = session.addUserMessage(inlinePrompt);
 	}
 	if (!parentUuid) session.save();
 	const records = parentUuid ? savePrefixSession(session, prefix, parentUuid) : session.records.length;

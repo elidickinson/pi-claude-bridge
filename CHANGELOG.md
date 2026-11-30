@@ -2,7 +2,7 @@
 
 ## UNRELEASED
 
-- **Fix: stop resumed turns from hanging on a stale Claude Code checkpoint (#297)** — Rebuilt sessions no longer carry over checkpoints that can hide the new prompt.
+- **Fix: prevent hangs and missing history in rebuilt sessions (#297)** — Stale Claude Code checkpoints no longer hide the new prompt or recent messages. Thanks @Kiraibens.
 - **Fix: extensions can call claude-bridge models directly through pi-ai (#268)** — Tools like `session_query` that call pi-ai's `complete()` no longer fail with `No API provider registered for api: claude-bridge`. These one-shot calls run in their own Claude Code process and leave the conversation's session alone; calls with tools or history are not supported. Thanks @james-tindal.
 - **Fix: one-off calls report token usage and use your Claude Code auth settings** — Compaction and branch summaries and direct pi-ai calls no longer report zero tokens and cost, and now read `~/.claude/settings.json` like normal turns (auth via `env`/`apiKeyHelper`, model routing) while running in Claude Code's safe mode, without your skills, plugins, hooks or slash commands. A call cancelled before it starts no longer launches Claude Code.
 

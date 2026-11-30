@@ -114,9 +114,9 @@ it("a compacted tool turn resumes once, keeping its steer and compaction notice 
 	assert.doesNotMatch(request, /No response requested\./);
 });
 
-it("an inline prompt reaches Claude Code past a copied checkpoint on another branch (#297)", async () => {
+for (const delivery of ["inline", "stdin"]) it(`a rebuilt transcript keeps its history when resuming via ${delivery} (#297)`, { timeout: 30_000 }, async () => {
 	const first = user("first prompt");
-	const reply = await turn([first]);
+	const reply = await turn([first], AbortSignal.timeout(10_000));
 	const { model, promptDigest } = __test.getSharedSession("pi-native");
 	const session = createSession({ projectPath: cwd, model });
 	const call = { type: "toolCall", id: "toolu_read", name: "read", arguments: { path: "a" } };
@@ -134,11 +134,16 @@ it("an inline prompt reaches Claude Code past a copied checkpoint on another bra
 	writeFileSync(session.jsonlPath, [opening, answer, ...checkpoint, ...toolTurn].map((row) => JSON.stringify(row) + "\n").join(""));
 	__test.setSharedSession("pi-native", state);
 
+	const suffix = delivery === "stdin" ? [user("what did you read?"), say("an imported answer")] : [];
 	const before = requests.length;
-	await turn([...priors, user("continue after the read")], AbortSignal.timeout(5_000));
-	assert.equal(launches.at(-1).env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN, "1");
+	await turn([...priors, ...suffix, user("continue after the read")], AbortSignal.timeout(10_000));
+	const launch = launches.at(-1);
+	assert.ok(launch.resume && launch.resume !== session.sessionId, "resumes the rebuilt transcript");
+	assert.equal(launch.forkSession, undefined);
+	assert.equal(launch.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN, delivery === "inline" ? "1" : undefined);
 	assert.equal(requests.length, before + 1);
 	assert.match(requests.at(-1), /result-a.*continue after the read/);
+	if (delivery === "stdin") assert.match(requests.at(-1), /what did you read\?.*an imported answer/);
 });
 
 it("Claude Code's reserved transcript markers reach the API through stdin", async () => {
