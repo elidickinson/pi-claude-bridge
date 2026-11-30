@@ -2,6 +2,7 @@
 // the context-file excludes, the effort mapping and how its failures read.
 
 import type { EffortLevel, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { createRequire } from "node:module";
 
 // Applied to every Claude Code subprocess the bridge spawns — provider and compact
 // summary. One place, so a guard is added once rather than twice, and so a missing
@@ -87,6 +88,33 @@ export function ccChildEnv(overrides: Record<string, string> = {}, parent: NodeJ
 // paths; the filename globs cover user, ancestor, project and .claude/ copies,
 // while rules need their own. Managed/policy memory is not excludable by design.
 export const CLAUDE_MD_EXCLUDES = ["**/CLAUDE.md", "**/AGENTS.md", "**/.claude/rules/**"];
+
+const SDK_PACKAGE = "@anthropic-ai/claude-agent-sdk";
+let bundledExecutable: string | null | undefined;
+
+// The SDK's bundled Claude Code binary, found once. Without
+// pathToClaudeCodeExecutable the SDK looks it up on every query(), and on Linux
+// that lookup calls process.report.getReport() to tell musl from glibc, which
+// blocks pi's event loop for seconds (#287). Mirrors the SDK's lookup (vJ() in
+// sdk.mjs 0.3.321), resolved from the SDK's own location so nested installs
+// (pnpm) work. Platform packages declare their libc, so normally only one Linux
+// variant is installed and the libc check runs only when both are. Undefined
+// when none is found: the SDK then reports its own error.
+export function bundledClaudeExecutable(): string | undefined {
+	if (bundledExecutable === undefined) {
+		const sdkRequire = createRequire(createRequire(import.meta.url).resolve(SDK_PACKAGE));
+		const { platform, arch } = process;
+		const packages = platform === "android" ? [`${SDK_PACKAGE}-linux-${arch}-android`]
+			: platform === "linux" ? [`${SDK_PACKAGE}-linux-${arch}`, `${SDK_PACKAGE}-linux-${arch}-musl`]
+			: [`${SDK_PACKAGE}-${platform}-${arch}`];
+		const found = packages.flatMap((name) => {
+			try { return [sdkRequire.resolve(`${name}/claude${platform === "win32" ? ".exe" : ""}`)]; } catch { return []; }
+		});
+		const musl = found.length > 1 && (process.report.getReport() as { header?: { glibcVersionRuntime?: string } }).header?.glibcVersionRuntime === undefined;
+		bundledExecutable = found[musl ? 1 : 0] ?? null;
+	}
+	return bundledExecutable ?? undefined;
+}
 
 // Pi reasoning levels → CC SDK effort levels
 export const REASONING_TO_EFFORT: Record<string, EffortLevel> = {
