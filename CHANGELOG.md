@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Fix: Claude 5 progress updates show as text, not reasoning (issue #211)** — They arrive as signed `thinking` blocks, so pi showed them as reasoning. The bridge now reads the `narration` tag in the signature, as Claude Code does.
+
 ## 0.13.1 — 2026-11-27
 
 - **Fix: preserve parent UI when headless subagents start (#292)** — Rate-limit warnings and other bridge notices still reach the parent session. Thanks @leierx.
