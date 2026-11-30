@@ -2,12 +2,15 @@
 // generated launch flags must be ones the native CLI accepts.
 import { it, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
+import { createSession } from "cc-session-io";
 import { digestMessages } from "../src/message-digests.js";
+import { stateFor } from "./lib/session-state.mjs";
 const mod = await import("../src/index.js");
 const { __test } = mod;
 const handlers = {};
@@ -109,6 +112,33 @@ it("a compacted tool turn resumes once, keeping its steer and compaction notice 
 	const request = requests.at(-1);
 	for (const text of ["result-a", "result-b", "focus on the second file", "context was compacted"]) assert.ok(request.includes(text), text);
 	assert.doesNotMatch(request, /No response requested\./);
+});
+
+it("an inline prompt reaches Claude Code past a copied checkpoint on another branch (#297)", async () => {
+	const first = user("first prompt");
+	const reply = await turn([first]);
+	const { model, promptDigest } = __test.getSharedSession("pi-native");
+	const session = createSession({ projectPath: cwd, model });
+	const call = { type: "toolCall", id: "toolu_read", name: "read", arguments: { path: "a" } };
+	const priors = [first, reply, user("read a"), { ...say(""), content: [call] }, {
+		role: "toolResult", toolCallId: call.id, toolName: "read", content: [{ type: "text", text: "result-a" }], isError: false, timestamp: 1,
+	}];
+	const state = stateFor(session, priors, model, { promptDigest });
+	const [opening, answer, ...toolTurn] = session.records;
+	const leafUuid = randomUUID();
+	const checkpoint = [
+		{ ...answer, type: "attachment", message: undefined, uuid: leafUuid, parentUuid: answer.uuid, attachment: { type: "todo_reminder", content: [], itemCount: 0 } },
+		{ type: "last-prompt", sessionId: session.sessionId, lastPrompt: first.content, leafUuid },
+	];
+	session.save();
+	writeFileSync(session.jsonlPath, [opening, answer, ...checkpoint, ...toolTurn].map((row) => JSON.stringify(row) + "\n").join(""));
+	__test.setSharedSession("pi-native", state);
+
+	const before = requests.length;
+	await turn([...priors, user("continue after the read")], AbortSignal.timeout(5_000));
+	assert.equal(launches.at(-1).env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN, "1");
+	assert.equal(requests.length, before + 1);
+	assert.match(requests.at(-1), /result-a.*continue after the read/);
 });
 
 it("Claude Code's reserved transcript markers reach the API through stdin", async () => {
