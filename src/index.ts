@@ -379,16 +379,16 @@ function isolatedStreamFn(model: Model<any>, context: Context, options?: SimpleS
 /** Entry point for extensions that call pi-ai's complete()/stream() directly with a
  *  bridge model (session_query, pi-session-summary). Such a call is not part of pi's
  *  conversation even when it carries that conversation's sessionId, so it never touches
- *  the conversation's Claude Code session: a one-shot text prompt runs on the isolated
- *  path, anything else fails on the stream. */
+ *  the conversation's Claude Code session: a one-shot prompt (text and images) runs on
+ *  the isolated path, anything else fails on the stream. */
 function streamDirectCall(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
 	const bridgeContext = toBridgeContext(context);
 	const [message, ...rest] = bridgeContext.messages;
 	const oneShot = !bridgeContext.tools?.length && rest.length === 0 && message?.role === "user"
-		&& (typeof message.content === "string" || message.content.every((block) => block.type === "text"));
+		&& (typeof message.content === "string" || message.content.every((block) => block.type === "text" || block.type === "image"));
 	if (oneShot) return isolatedStreamFn(model, bridgeContext, options);
 	const stream = createAssistantMessageEventStream();
-	const error = newAssistantOutput(model, "", "error", "claude-bridge: direct pi-ai calls support only a single text user message with no tools");
+	const error = newAssistantOutput(model, "", "error", "claude-bridge: direct pi-ai calls support only a single user message with no tools");
 	queueMicrotask(() => endStream(stream, { type: "error", reason: "error", error }));
 	return stream;
 }
@@ -416,17 +416,22 @@ async function runIsolatedSummary(
 	try {
 		if (options?.signal?.aborted) return endAborted();
 		const promptText = extractUserPrompt(context.messages);
-		if (!promptText) throw new Error("runIsolatedSummary: one-off summary without a user prompt (last message is not user?)");
+		// Images ride along as content blocks (an advisor reading a screenshot); a text-only
+		// prompt stays a string, so Claude Code closes stdin after the one turn.
+		const promptBlocks = extractUserPromptBlocks(context.messages);
+		if (!promptText && !promptBlocks) throw new Error("runIsolatedSummary: one-off summary without a user prompt (last message is not user?)");
 		const cwd = sessionCwdFor(summarySessionFor(options?.signal) ?? options?.sessionId);
 		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable || bundledClaudeExecutable();
 		const cliModel = claudeCodeModelId(model, longContextSettings);
 		// Honour the caller's reasoning level, same mapping as the provider path.
 		const effort = effortForReasoning(model, options?.reasoning);
 		const thinking = thinkingForReasoning(model, options?.reasoning);
-		debug(`compact summary: spawn model=${cliModel} registeredModel=${model.id} effort=${effort ?? "default"}${thinking ? " thinking=disabled" : ""} promptLen=${promptText.length}`);
+		debug(`compact summary: spawn model=${cliModel} registeredModel=${model.id} effort=${effort ?? "default"}${thinking ? " thinking=disabled" : ""} promptLen=${promptText?.length ?? 0}${promptBlocks ? ` images=${promptBlocks.filter((b) => b.type === "image").length}` : ""}`);
 
 		sdkQuery = queryImpl({
-			prompt: promptText,
+			// An iterable prompt ends Claude Code's input once its one message is written:
+			// this query serves no MCP tools or hooks, so the SDK has no reason to hold stdin.
+			prompt: promptBlocks ? (async function* () { yield userMessage(promptBlocks); })() : promptText!,
 			options: {
 				cwd,
 				env: traceQueryStart(traceQueryId, { kind: "isolated-summary", callId: traceCallId, model: cliModel }, ccChildEnv(options?.env)),
