@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Fix: one-off calls keep their images** — Summaries, extension one-shots (an advisor asked about a screenshot) and direct pi-ai calls sent only the prompt's text, so Claude Code never saw the attached image; image blocks now reach it on the isolated path too.
+
 ## 0.13.2 — 2026-11-30
 
 - **Fix: no multi-second delay before each query on Linux (#287)** — To work around an issue in the upstream Agent SDK, the bridge now finds Claude Code's bundled binary itself and memoizes it. Thanks @MiguezPablo.
