@@ -146,3 +146,49 @@ describe("the old askClaude setting", () => {
 		assert.doesNotThrow(() => startSessions({ ui: {} }));
 	}));
 });
+
+describe("provider.claudeSkills (Claude Code's skills as pi skills)", () => {
+	const write = (provider) => { mkdirSync(getAgentDir(), { recursive: true }); writeFileSync(join(getAgentDir(), "claude-bridge.json"), JSON.stringify({ provider })); };
+
+	/** Activate the extension and return its resources_discover handler, if it registered one. */
+	function discoverHandler() {
+		let handler;
+		activate({
+			on: (event, fn) => { if (event === "resources_discover") handler = fn; },
+			registerProvider: () => {},
+		});
+		return handler;
+	}
+
+	it("registers nothing when unset or false", () => withTempHome(() => {
+		for (const provider of [{}, { claudeSkills: false }]) {
+			write(provider);
+			assert.equal(discoverHandler(), undefined, JSON.stringify(provider));
+		}
+	}));
+
+	it("rejects values that are not a boolean", () => withTempHome(() => {
+		for (const bad of ["yes", 1, null, ["a"]]) {
+			write({ claudeSkills: bad });
+			assert.throws(() => loadConfig(), /provider\.claudeSkills must be true or false/, JSON.stringify(bad));
+		}
+	}));
+
+	it("offers the Claude skills directory only while a claude-bridge model is active", () => withTempHome((home) => {
+		const claudeDir = join(home, "claude-config");
+		mkdirSync(join(claudeDir, "skills"), { recursive: true });
+		const old = process.env.CLAUDE_CONFIG_DIR;
+		process.env.CLAUDE_CONFIG_DIR = claudeDir;
+		try {
+			write({ claudeSkills: true });
+			const handler = discoverHandler();
+			assert.deepEqual(handler({ reason: "startup" }, { model: { provider: "claude-bridge" } }), { skillPaths: [join(claudeDir, "skills")] });
+			assert.deepEqual(handler({ reason: "startup" }, { model: { provider: "anthropic" } }), {});
+			assert.deepEqual(handler({ reason: "startup" }, {}), {});
+			rmSync(join(claudeDir, "skills"), { recursive: true });
+			assert.deepEqual(handler({ reason: "reload" }, { model: { provider: "claude-bridge" } }), {}, "missing directory");
+		} finally {
+			if (old === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = old;
+		}
+	}));
+});

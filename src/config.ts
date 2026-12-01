@@ -7,6 +7,7 @@
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { existsSync, readFileSync } from "fs";
+import { homedir } from "os";
 import { join } from "path";
 
 export interface Config {
@@ -32,6 +33,10 @@ export interface Config {
 		// off, making pi's prompt the whole system prompt. Any other value is a startup
 		// error. Loaded config holds "claude_code" when on and omits the key when off.
 		systemPromptPreset?: "claude_code" | false | null;
+		// Register Claude Code's user skills (<claude config dir>/skills) as pi skills, so
+		// they list in pi's prompt and run as /skill:name, while a claude-bridge model is
+		// active. Off by default.
+		claudeSkills?: boolean;
 	};
 }
 
@@ -49,6 +54,11 @@ export function claudeCodeSettings(provider: Config["provider"] = {}): { autoMem
 	return { autoMemoryEnabled: provider.autoMemoryEnabled ?? false };
 }
 
+/** Claude Code's user skills directory; CLAUDE_CONFIG_DIR wins over ~/.claude like in Claude Code. */
+export function claudeSkillsDir(env: NodeJS.ProcessEnv = process.env): string {
+	return join(env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "skills");
+}
+
 export function globalConfigPath(): string {
 	return join(getAgentDir(), "claude-bridge.json");
 }
@@ -58,6 +68,10 @@ export function loadConfig(): Config {
 	const preset = global.provider?.systemPromptPreset as unknown;
 	if (preset !== undefined && preset !== null && preset !== false && preset !== "claude_code") {
 		throw new Error(`claude-bridge: provider.systemPromptPreset must be "claude_code" or unset (on), or false/null (off), got ${JSON.stringify(preset)}`);
+	}
+	const claudeSkills = global.provider?.claudeSkills as unknown;
+	if (claudeSkills !== undefined && typeof claudeSkills !== "boolean") {
+		throw new Error(`claude-bridge: provider.claudeSkills must be true or false, got ${JSON.stringify(claudeSkills)}`);
 	}
 	// Normalize unset to "claude_code" and false/null to absent so each state hashes one way.
 	const provider = { ...global.provider };
