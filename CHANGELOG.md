@@ -1,6 +1,6 @@
 # Changelog
 
-## UNRELEASED
+## 0.13.2 — 2026-11-30
 
 - **Fix: no multi-second delay before each query on Linux (#287)** — To work around an issue in the upstream Agent SDK, the bridge now finds Claude Code's bundled binary itself and memoizes it. Thanks @MiguezPablo.
 - **Fix: prevent hangs and missing history in rebuilt sessions (#297)** — Stale Claude Code checkpoints no longer hide the new prompt or recent messages. Thanks @Kiraibens.
