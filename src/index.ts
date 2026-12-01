@@ -23,7 +23,7 @@ import { makePromptStream, userMessage, type PromptStream } from "./prompt-strea
 import { claudeCodeSettings, globalConfigPath, loadConfig, type Config } from "./config.js";
 import { collectCarriedAttachments } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
-import { nonSystemMessages, toBridgeContext } from "./transcript.js";
+import { carriesPiPrompt, nonSystemMessages, toBridgeContext } from "./transcript.js";
 import { forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, summarySessionFor } from "./session-cwd.js";
 import { updateUsage, type SdkUsage } from "./usage.js";
 import { rateLimitResponse } from "./rate-limit.js";
@@ -1800,6 +1800,19 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	if (options?.cacheRetention === "none") {
 		debug(`provider: one-off summarizer call (cacheRetention none) routed to isolated summary, msgs=${context.messages.length}`);
 		traceEvent("route", { callId: traceCallId, route: "isolated-summary" });
+		return isolatedStreamFn(model, context, options, traceCallId);
+	}
+
+	// An extension's side call (an advisor consulted from inside a tool call, a
+	// classifier) while a query runs or sits parked on a tool call: user messages only, no
+	// tools, and not pi's prompt. The main lane would take it for a reentrant query and,
+	// with the conversation's sessionId, discard the parked query, so the conversation's
+	// Claude Code session is rebuilt mid-turn. Serve it standalone instead. pi's own turns
+	// always carry pi's prompt state, so none of them can match.
+	if (activeQueryContexts.size > 0 && !context.tools?.length && context.messages.length > 0
+		&& context.messages.every((message) => message.role === "user") && !carriesPiPrompt(sourceContext.messages)) {
+		debug(`provider: side call (user-only, no tools, not pi's prompt) while ${activeQueryContexts.size} query active, routed to isolated path, msgs=${context.messages.length}`);
+		traceEvent("route", { callId: traceCallId, route: "isolated-side-call" });
 		return isolatedStreamFn(model, context, options, traceCallId);
 	}
 
