@@ -2,7 +2,7 @@
 
 ## UNRELEASED
 
-- **Add: `provider.skills` to use Claude Code's own skills** — `"all"` or a list of names serves Claude Code's `Skill` tool with those skills (`~/.claude/skills`, user plugins). Off by default, as before.
+- **Add: `provider.claudeSkills` to use Claude Code's skills as pi skills** — Registers `~/.claude/skills` with pi while a bridge model is active, so they appear in the prompt and as `/skill:name`. Off by default.
 
 ## 0.13.2 — 2026-11-30
 

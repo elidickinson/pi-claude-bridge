@@ -5,7 +5,7 @@ import { query, type EffortLevel, type SDKMessage, type SettingSource, type Thin
 import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { createSession, deleteSession, getSessionPath } from "cc-session-io";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname } from "path";
 import { PROVIDER_ID, messageContentToText } from "./convert.js";
 import { QueryProcess } from "./query-process.js";
@@ -20,7 +20,7 @@ import { compareHistory, copyRecording, importHistory, LiveRecording, type Recor
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
-import { claudeCodeSettings, claudeSkillsOption, globalConfigPath, loadConfig, type Config } from "./config.js";
+import { claudeCodeSettings, claudeSkillsDir, globalConfigPath, loadConfig, type Config } from "./config.js";
 import { collectCarriedAttachments } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
@@ -2070,7 +2070,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
 			cwd,
 			env: childEnv,
-			...claudeSkillsOption(providerSettings),
+			tools: [],
 			permissionMode: "bypassPermissions",
 			includePartialMessages: true,
 			// User settings only. A repo's .claude/settings.json and settings.local.json can
@@ -2332,6 +2332,16 @@ export default function (pi: ExtensionAPI) {
 			g[ACTIVE_STREAM_SIMPLE_KEY] = undefined;
 		}
 	};
+	// provider.claudeSkills: hand Claude Code's user skills to pi while a bridge model is
+	// active, so they list in pi's prompt and run as /skill:name. Evaluated at startup and
+	// /reload; switching to or from a bridge model takes a /reload to apply.
+	if (providerSettings.claudeSkills) {
+		pi.on("resources_discover", (_event, ctx) => {
+			const dir = claudeSkillsDir();
+			if (ctx.model?.provider !== PROVIDER_ID || !existsSync(dir)) return {};
+			return { skillPaths: [dir] };
+		});
+	}
 	pi.on("session_start", (event, ctx) => {
 		if (ctx.ui && ctx.hasUI !== false) piUI = ctx.ui;
 		rememberSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);

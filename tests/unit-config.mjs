@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { claudeCodeSettings, claudeSkillsOption, loadConfig } from "../src/config.js";
+import { claudeCodeSettings, loadConfig } from "../src/config.js";
 import activate, { __test } from "../src/index.js";
 
 function withTempHome(fn) {
@@ -147,26 +147,48 @@ describe("the old askClaude setting", () => {
 	}));
 });
 
-describe("provider.skills (Claude Code's own skills)", () => {
-	const write = (provider) => writeFileSync(join(getAgentDir(), "claude-bridge.json"), JSON.stringify({ provider }));
-	const load = (provider) => { mkdirSync(getAgentDir(), { recursive: true }); write(provider); return loadConfig().provider; };
+describe("provider.claudeSkills (Claude Code's skills as pi skills)", () => {
+	const write = (provider) => { mkdirSync(getAgentDir(), { recursive: true }); writeFileSync(join(getAgentDir(), "claude-bridge.json"), JSON.stringify({ provider })); };
 
-	it("serves no Claude Code tools when unset, so no skills reach the model", () => withTempHome(() => {
-		assert.deepEqual(claudeSkillsOption(load({})), { tools: [] });
+	/** Activate the extension and return its resources_discover handler, if it registered one. */
+	function discoverHandler() {
+		let handler;
+		activate({
+			on: (event, fn) => { if (event === "resources_discover") handler = fn; },
+			registerProvider: () => {},
+		});
+		return handler;
+	}
+
+	it("registers nothing when unset or false", () => withTempHome(() => {
+		for (const provider of [{}, { claudeSkills: false }]) {
+			write(provider);
+			assert.equal(discoverHandler(), undefined, JSON.stringify(provider));
+		}
 	}));
 
-	it("false serves no Claude Code tools either", () => withTempHome(() => {
-		assert.deepEqual(claudeSkillsOption(load({ skills: false })), { tools: [] });
+	it("rejects values that are not a boolean", () => withTempHome(() => {
+		for (const bad of ["yes", 1, null, ["a"]]) {
+			write({ claudeSkills: bad });
+			assert.throws(() => loadConfig(), /provider\.claudeSkills must be true or false/, JSON.stringify(bad));
+		}
 	}));
 
-	it("\"all\" and a name list serve the Skill tool, filtered by the SDK option", () => withTempHome(() => {
-		assert.deepEqual(claudeSkillsOption(load({ skills: "all" })), { tools: ["Skill"], skills: "all" });
-		assert.deepEqual(claudeSkillsOption(load({ skills: ["hallmark", "plug:one"] })), { tools: ["Skill"], skills: ["hallmark", "plug:one"] });
-	}));
-
-	it("rejects values that are not false, \"all\" or a list of names", () => withTempHome(() => {
-		for (const bad of [true, "none", 3, ["ok", 1], [""], null]) {
-			assert.throws(() => load({ skills: bad }), /provider\.skills must be false, "all" or an array/, JSON.stringify(bad));
+	it("offers the Claude skills directory only while a claude-bridge model is active", () => withTempHome((home) => {
+		const claudeDir = join(home, "claude-config");
+		mkdirSync(join(claudeDir, "skills"), { recursive: true });
+		const old = process.env.CLAUDE_CONFIG_DIR;
+		process.env.CLAUDE_CONFIG_DIR = claudeDir;
+		try {
+			write({ claudeSkills: true });
+			const handler = discoverHandler();
+			assert.deepEqual(handler({ reason: "startup" }, { model: { provider: "claude-bridge" } }), { skillPaths: [join(claudeDir, "skills")] });
+			assert.deepEqual(handler({ reason: "startup" }, { model: { provider: "anthropic" } }), {});
+			assert.deepEqual(handler({ reason: "startup" }, {}), {});
+			rmSync(join(claudeDir, "skills"), { recursive: true });
+			assert.deepEqual(handler({ reason: "reload" }, { model: { provider: "claude-bridge" } }), {}, "missing directory");
+		} finally {
+			if (old === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = old;
 		}
 	}));
 });

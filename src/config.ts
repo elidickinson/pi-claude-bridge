@@ -7,6 +7,7 @@
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { existsSync, readFileSync } from "fs";
+import { homedir } from "os";
 import { join } from "path";
 
 export interface Config {
@@ -32,11 +33,10 @@ export interface Config {
 		// off, making pi's prompt the whole system prompt. Any other value is a startup
 		// error. Loaded config holds "claude_code" when on and omits the key when off.
 		systemPromptPreset?: "claude_code" | false | null;
-		// Claude Code's own skills (~/.claude/skills, user plugins). Unset keeps Claude
-		// Code's defaults; false hides them all (pi's skills are unaffected, they travel
-		// in pi's prompt); "all" enables every discovered skill; a string[] enables only
-		// the named ones (SKILL.md name, or "plugin:skill").
-		skills?: false | "all" | string[];
+		// Register Claude Code's user skills (<claude config dir>/skills) as pi skills, so
+		// they list in pi's prompt and run as /skill:name, while a claude-bridge model is
+		// active. Off by default.
+		claudeSkills?: boolean;
 	};
 }
 
@@ -54,16 +54,9 @@ export function claudeCodeSettings(provider: Config["provider"] = {}): { autoMem
 	return { autoMemoryEnabled: provider.autoMemoryEnabled ?? false };
 }
 
-/**
- * Claude Code's own skills on the provider path. The query runs with `tools: []`,
- * which also hides every skill from the model, so unset and `false` keep that and
- * "all" or a name list also serve the `Skill` tool, filtered by the SDK `skills`
- * option. Claude Code runs `Skill` itself; the bridge never forwards it to pi.
- */
-export function claudeSkillsOption(provider: Config["provider"] = {}): { tools: string[]; skills?: "all" | string[] } {
-	const s = provider.skills;
-	if (s === undefined || s === false) return { tools: [] };
-	return { tools: ["Skill"], skills: s };
+/** Claude Code's user skills directory; CLAUDE_CONFIG_DIR wins over ~/.claude like in Claude Code. */
+export function claudeSkillsDir(env: NodeJS.ProcessEnv = process.env): string {
+	return join(env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "skills");
 }
 
 export function globalConfigPath(): string {
@@ -76,11 +69,9 @@ export function loadConfig(): Config {
 	if (preset !== undefined && preset !== null && preset !== false && preset !== "claude_code") {
 		throw new Error(`claude-bridge: provider.systemPromptPreset must be "claude_code" or unset (on), or false/null (off), got ${JSON.stringify(preset)}`);
 	}
-	const skills = global.provider?.skills as unknown;
-	const validSkills = skills === undefined || skills === false || skills === "all"
-		|| (Array.isArray(skills) && skills.every((n) => typeof n === "string" && n.length > 0));
-	if (!validSkills) {
-		throw new Error(`claude-bridge: provider.skills must be false, "all" or an array of skill names, got ${JSON.stringify(skills)}`);
+	const claudeSkills = global.provider?.claudeSkills as unknown;
+	if (claudeSkills !== undefined && typeof claudeSkills !== "boolean") {
+		throw new Error(`claude-bridge: provider.claudeSkills must be true or false, got ${JSON.stringify(claudeSkills)}`);
 	}
 	// Normalize unset to "claude_code" and false/null to absent so each state hashes one way.
 	const provider = { ...global.provider };

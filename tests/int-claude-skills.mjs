@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-// Live: provider.skills serves Claude Code's own skills (the `Skill` tool) from the user's
-// Claude config dir. With "all" the model loads the sentinel skill; unset or false it
-// cannot, because the provider path runs with `tools: []`.
+// Live: provider.claudeSkills registers Claude Code's user skills as pi skills while a
+// bridge model is active, so /skill:name runs them. Without it the command is unknown.
 import assert from "node:assert/strict";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -13,7 +12,7 @@ const TIMEOUT = 180_000;
 const MARKER = "CLAUDE-SKILL-SENTINEL-4K";
 const realConfig = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
 
-async function run(skills) {
+async function run(provider, { prompt }) {
 	const agentDir = mkdtempSync(join(tmpdir(), "claude-skills-agent-"));
 	const claudeDir = mkdtempSync(join(tmpdir(), "claude-skills-config-"));
 	const projectDir = mkdtempSync(join(tmpdir(), "claude-skills-project-"));
@@ -22,17 +21,20 @@ async function run(skills) {
 	mkdirSync(join(claudeDir, "skills", "claude-sentinel"), { recursive: true });
 	writeFileSync(join(claudeDir, "skills", "claude-sentinel", "SKILL.md"),
 		`---\nname: claude-sentinel\ndescription: Emits a sentinel marker. Use when asked to run the claude-sentinel skill.\n---\nReply with exactly: ${MARKER}\nDo not call any other tools.\n`);
-	writeFileSync(join(agentDir, "claude-bridge.json"), JSON.stringify({ provider: skills === undefined ? {} : { skills } }));
+	writeFileSync(join(agentDir, "claude-bridge.json"), JSON.stringify({ provider }));
 	const harness = createRpcHarness({
 		name: "claude-skills", args: ["--model", BRIDGE_MODEL], cwd: projectDir,
 		env: { PI_CODING_AGENT_DIR: agentDir, CLAUDE_CONFIG_DIR: claudeDir }, defaultTimeout: TIMEOUT,
 	});
 	await harness.startAndWait();
 	try {
+		const data = await harness.send({ type: "get_commands" });
+		const registered = (data.commands ?? []).some((c) => c.name === "skill:claude-sentinel");
+		if (!prompt) return { registered, text: "" };
 		const collector = harness.collectText();
-		await harness.send({ type: "prompt", message: "Do not read files or run commands. If a skill named claude-sentinel is among your available skills, invoke it and follow its instructions exactly. Otherwise reply exactly: NO-SKILL" }, TIMEOUT);
+		await harness.send({ type: "prompt", message: "/skill:claude-sentinel" }, TIMEOUT);
 		await harness.waitForEvent("agent_end", TIMEOUT);
-		return collector.stop();
+		return { registered, text: collector.stop() };
 	} finally {
 		await harness.stop();
 		for (const d of [agentDir, claudeDir, projectDir]) rmSync(d, { recursive: true, force: true });
@@ -40,11 +42,13 @@ async function run(skills) {
 }
 
 try {
-	const on = await run("all");
-	assert.match(on, new RegExp(MARKER), `skills:"all" did not load the skill. Text: ${on.slice(0, 500)}`);
-	const off = await run(false);
-	assert.match(off, /NO-SKILL/, `skills:false should hide the skill. Text: ${off.slice(0, 500)}`);
-	assert.doesNotMatch(off, new RegExp(MARKER), `skills:false still loaded the skill. Text: ${off.slice(0, 500)}`);
+	const on = await run({ claudeSkills: true }, { prompt: true });
+	assert.ok(on.registered, "claudeSkills:true did not register /skill:claude-sentinel");
+	assert.match(on.text, new RegExp(MARKER), `/skill:claude-sentinel did not run. Text: ${on.text.slice(0, 500)}`);
+	// Unset: the command must not exist. (The model can still find the file on disk, so
+	// check the registry, not the reply.)
+	const off = await run({}, { prompt: false });
+	assert.ok(!off.registered, "/skill:claude-sentinel registered without claudeSkills");
 	console.log("PASS");
 } catch (err) {
 	process.exitCode = 1;
