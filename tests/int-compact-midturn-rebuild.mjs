@@ -84,8 +84,10 @@ function writeBigFixture(name, seed) {
 
 /** in + cacheRead + cacheWrite off one of the bridge's `usage:` debug lines —
  *  the prompt half of the request, which is what pi's threshold reads and what
- *  a stale query keeps reporting. */
+ *  a stale query keeps reporting. One-off calls (pi's compaction summaries)
+ *  log usage as piSession=none and are not the turn's query, so they're skipped. */
 function promptTokens(line) {
+	if (line.includes("piSession=none")) return null;
 	const match = /usage: in=(\d+) out=\d+ cacheRead=(\d+) cacheWrite=(\d+)/.exec(line);
 	return match ? Number(match[1]) + Number(match[2]) + Number(match[3]) : null;
 }
