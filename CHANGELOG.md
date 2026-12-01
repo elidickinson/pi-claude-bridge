@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Fix: an extension's side call no longer rebuilds the conversation's session mid-turn** — A call made from inside a tool call with the conversation's `sessionId` (pi-advisor-flow's `ask_advisor`), carrying user messages only, no tools and not pi's prompt, was taken for a reentrant query and discarded the query parked on that tool call. Such calls are now served standalone on the isolated path, and the turn continues on its parked query.
+
 ## 0.13.2 — 2026-11-30
 
 - **Fix: no multi-second delay before each query on Linux (#287)** — To work around an issue in the upstream Agent SDK, the bridge now finds Claude Code's bundled binary itself and memoizes it. Thanks @MiguezPablo.

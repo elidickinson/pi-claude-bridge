@@ -31,6 +31,24 @@ export function toBridgeContext(context: Context): Context {
 	};
 }
 
+/**
+ * Whether `messages` carry pi's own prompt state rather than an extension's plain
+ * `systemPrompt`. pi's turns hand over the session transcript's system messages (prompt
+ * sections, tool deltas, each stamped when pi wrote it). An extension calling the model
+ * through pi's ModelRuntime passes `systemPrompt`/`tools`, which pi-ai's
+ * `normalizeContext` folds into exactly one leading system message stamped 0 and without
+ * sections (`createInitialSystemMessage`); that fold, or no system message at all, is
+ * not pi's prompt.
+ */
+export function carriesPiPrompt(messages: readonly Context["messages"][number][]): boolean {
+	const system = messages.filter((message) => message.role === "system");
+	if (system.length === 0) return false;
+	const [head] = system;
+	const folded = system.length === 1 && messages[0] === head && head.timestamp === 0
+		&& head.sections === undefined && head.toolsRemoved === undefined;
+	return !folded;
+}
+
 /** `messages` with every prompt-state system message removed from conversation history. */
 export function nonSystemMessages<T extends { role: string }>(messages: readonly T[]): T[] {
 	return messages.filter((message) => message.role !== "system");
