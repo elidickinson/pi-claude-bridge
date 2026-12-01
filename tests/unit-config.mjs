@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { claudeCodeSettings, loadConfig } from "../src/config.js";
+import { claudeCodeSettings, claudeSkillsOption, loadConfig } from "../src/config.js";
 import activate, { __test } from "../src/index.js";
 
 function withTempHome(fn) {
@@ -144,5 +144,29 @@ describe("the old askClaude setting", () => {
 		enableOldSetting();
 		assert.equal(startSessions({ tools: null }).length, 1);
 		assert.doesNotThrow(() => startSessions({ ui: {} }));
+	}));
+});
+
+describe("provider.skills (Claude Code's own skills)", () => {
+	const write = (provider) => writeFileSync(join(getAgentDir(), "claude-bridge.json"), JSON.stringify({ provider }));
+	const load = (provider) => { mkdirSync(getAgentDir(), { recursive: true }); write(provider); return loadConfig().provider; };
+
+	it("serves no Claude Code tools when unset, so no skills reach the model", () => withTempHome(() => {
+		assert.deepEqual(claudeSkillsOption(load({})), { tools: [] });
+	}));
+
+	it("false serves no Claude Code tools either", () => withTempHome(() => {
+		assert.deepEqual(claudeSkillsOption(load({ skills: false })), { tools: [] });
+	}));
+
+	it("\"all\" and a name list serve the Skill tool, filtered by the SDK option", () => withTempHome(() => {
+		assert.deepEqual(claudeSkillsOption(load({ skills: "all" })), { tools: ["Skill"], skills: "all" });
+		assert.deepEqual(claudeSkillsOption(load({ skills: ["hallmark", "plug:one"] })), { tools: ["Skill"], skills: ["hallmark", "plug:one"] });
+	}));
+
+	it("rejects values that are not false, \"all\" or a list of names", () => withTempHome(() => {
+		for (const bad of [true, "none", 3, ["ok", 1], [""], null]) {
+			assert.throws(() => load({ skills: bad }), /provider\.skills must be false, "all" or an array/, JSON.stringify(bad));
+		}
 	}));
 });

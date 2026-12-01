@@ -32,6 +32,11 @@ export interface Config {
 		// off, making pi's prompt the whole system prompt. Any other value is a startup
 		// error. Loaded config holds "claude_code" when on and omits the key when off.
 		systemPromptPreset?: "claude_code" | false | null;
+		// Claude Code's own skills (~/.claude/skills, user plugins). Unset keeps Claude
+		// Code's defaults; false hides them all (pi's skills are unaffected, they travel
+		// in pi's prompt); "all" enables every discovered skill; a string[] enables only
+		// the named ones (SKILL.md name, or "plugin:skill").
+		skills?: false | "all" | string[];
 	};
 }
 
@@ -49,6 +54,18 @@ export function claudeCodeSettings(provider: Config["provider"] = {}): { autoMem
 	return { autoMemoryEnabled: provider.autoMemoryEnabled ?? false };
 }
 
+/**
+ * Claude Code's own skills on the provider path. The query runs with `tools: []`,
+ * which also hides every skill from the model, so unset and `false` keep that and
+ * "all" or a name list also serve the `Skill` tool, filtered by the SDK `skills`
+ * option. Claude Code runs `Skill` itself; the bridge never forwards it to pi.
+ */
+export function claudeSkillsOption(provider: Config["provider"] = {}): { tools: string[]; skills?: "all" | string[] } {
+	const s = provider.skills;
+	if (s === undefined || s === false) return { tools: [] };
+	return { tools: ["Skill"], skills: s };
+}
+
 export function globalConfigPath(): string {
 	return join(getAgentDir(), "claude-bridge.json");
 }
@@ -58,6 +75,12 @@ export function loadConfig(): Config {
 	const preset = global.provider?.systemPromptPreset as unknown;
 	if (preset !== undefined && preset !== null && preset !== false && preset !== "claude_code") {
 		throw new Error(`claude-bridge: provider.systemPromptPreset must be "claude_code" or unset (on), or false/null (off), got ${JSON.stringify(preset)}`);
+	}
+	const skills = global.provider?.skills as unknown;
+	const validSkills = skills === undefined || skills === false || skills === "all"
+		|| (Array.isArray(skills) && skills.every((n) => typeof n === "string" && n.length > 0));
+	if (!validSkills) {
+		throw new Error(`claude-bridge: provider.skills must be false, "all" or an array of skill names, got ${JSON.stringify(skills)}`);
 	}
 	// Normalize unset to "claude_code" and false/null to absent so each state hashes one way.
 	const provider = { ...global.provider };

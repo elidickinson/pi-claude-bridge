@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Add: `provider.skills` to use Claude Code's own skills** — `"all"` or a list of names serves Claude Code's `Skill` tool with those skills (`~/.claude/skills`, user plugins). Off by default, as before.
+
 ## 0.13.2 — 2026-11-30
 
 - **Fix: no multi-second delay before each query on Linux (#287)** — To work around an issue in the upstream Agent SDK, the bridge now finds Claude Code's bundled binary itself and memoizes it. Thanks @MiguezPablo.
