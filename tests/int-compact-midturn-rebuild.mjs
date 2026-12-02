@@ -34,8 +34,8 @@
 //     continues from a rebuilt session, so that usage drops to roughly the
 //     compacted history, and the turn still finishes with its marker.
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRpcHarness } from "./lib/rpc-harness.mjs";
 
@@ -84,8 +84,10 @@ function writeBigFixture(name, seed) {
 
 /** in + cacheRead + cacheWrite off one of the bridge's `usage:` debug lines —
  *  the prompt half of the request, which is what pi's threshold reads and what
- *  a stale query keeps reporting. */
+ *  a stale query keeps reporting. One-off calls (pi's compaction summaries)
+ *  log usage as piSession=none and are not the turn's query, so they're skipped. */
 function promptTokens(line) {
+	if (line.includes("piSession=none")) return null;
 	const match = /usage: in=(\d+) out=\d+ cacheRead=(\d+) cacheWrite=(\d+)/.exec(line);
 	return match ? Number(match[1]) + Number(match[2]) + Number(match[3]) : null;
 }
@@ -225,6 +227,18 @@ try {
 		!/MCP handlers still waiting/.test(debugLog),
 		"a tool handler was left waiting — the discarded query stranded one",
 	);
+
+	// The turn goes on at its tool result. Opened with a stdin prompt, CC sees
+	// two user records in a row and inserts a <synthetic> "No response requested."
+	// between them, which the model reads as its own reply (#274).
+	const projects = join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"), "projects");
+	const ids = new Set([...debugLog.matchAll(/sessionId=([0-9a-f-]{36})/g)].map((m) => m[1]));
+	const files = readdirSync(projects).flatMap((dir) => [...ids].map((id) => join(projects, dir, `${id}.jsonl`))).filter(existsSync);
+	assert(files.length > 0, `found none of this run's Claude Code sessions under ${projects}`);
+	const synthetic = files.filter((file) => readFileSync(file, "utf8").split("\n").some((line) =>
+		line.includes('"<synthetic>"') && line.includes("No response requested.")));
+	assert(synthetic.length === 0, `Claude Code wrote a synthetic "No response requested." into ${synthetic.join(", ")}`);
+	console.log(`  sessions checked for a synthetic answer: ${files.length}`);
 
 	console.log("PASS");
 } catch (e) {

@@ -1,5 +1,5 @@
-import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type TextContent, type Tool, type UserMessage } from "@earendil-works/pi-ai";
-import { getModels } from "@earendil-works/pi-ai/compat";
+import { createAssistantMessageEventStream, ToolCallArgumentsStream, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type TextContent, type Tool, type UserMessage } from "@earendil-works/pi-ai";
+import { getModels, registerApiProvider } from "@earendil-works/pi-ai/compat";
 import { isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { query, type EffortLevel, type SDKMessage, type SettingSource, type ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
@@ -29,7 +29,7 @@ import { updateUsage, type SdkUsage } from "./usage.js";
 import { rateLimitResponse } from "./rate-limit.js";
 import { BRIDGE_VERSION, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId, traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict } from "./cache-trace.js";
 import { DEBUG, debug, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
-import { CC_CHILD_ENV, ccChildEnv, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText } from "./cc-child.js";
+import { bundledClaudeExecutable, CC_CHILD_ENV, ccChildEnv, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText } from "./cc-child.js";
 
 /** Unconditional diagnostic dump — for "should never happen" paths. Creates pi's agent
  *  dir itself: callers run inside streamSimple, where a missing dir must not throw. */
@@ -275,14 +275,23 @@ function extractUserPrompt(messages: Context["messages"]): string | null {
 		.join("\n");
 }
 
-/** Extract the current user turn as ContentBlockParam[] (preserving images).
- *  Returns null if no images — caller should fall back to string prompt. */
-function extractUserPromptBlocks(messages: Context["messages"]): ContentBlockParam[] | null {
+type PromptBlock = Extract<ContentBlockParam, { type: "text" }> | { type: "image"; source: Base64ImageSource };
+
+/** Claude Code can read these as transcript records rather than an unanswered prompt. */
+function canResumeInline(prompt: string | PromptBlock[]): boolean {
+	const text = typeof prompt === "string" ? prompt : [...prompt].reverse().find((block) => block.type === "text")?.text ?? "";
+	return !text.trimStart().startsWith("/")
+		&& !/^\[Request interrupted by user(?: for tool use)?\]$/.test(text)
+		&& !/^<(?:bash-(?:input|stdout|stderr)|command-(?:name|message)|local-command-(?:stdout|stderr|caveat))>/.test(text);
+}
+
+/** Extract the current user turn, preserving images. Returns null if no images. */
+function extractUserPromptBlocks(messages: Context["messages"]): PromptBlock[] | null {
 	const turn = messages.slice(turnStart(messages)) as UserMessage[];
 	if (turn.length === 0) return null;
 
 	let hasImage = false;
-	const blocks: ContentBlockParam[] = [];
+	const blocks: PromptBlock[] = [];
 	for (const message of turn) {
 		const content: (TextContent | ImageContent)[] = typeof message.content === "string"
 			? [{ type: "text", text: message.content }]
@@ -367,6 +376,23 @@ function isolatedStreamFn(model: Model<any>, context: Context, options?: SimpleS
 	return stream;
 }
 
+/** Entry point for extensions that call pi-ai's complete()/stream() directly with a
+ *  bridge model (session_query, pi-session-summary). Such a call is not part of pi's
+ *  conversation even when it carries that conversation's sessionId, so it never touches
+ *  the conversation's Claude Code session: a one-shot text prompt runs on the isolated
+ *  path, anything else fails on the stream. */
+function streamDirectCall(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
+	const bridgeContext = toBridgeContext(context);
+	const [message, ...rest] = bridgeContext.messages;
+	const oneShot = !bridgeContext.tools?.length && rest.length === 0 && message?.role === "user"
+		&& (typeof message.content === "string" || message.content.every((block) => block.type === "text"));
+	if (oneShot) return isolatedStreamFn(model, bridgeContext, options);
+	const stream = createAssistantMessageEventStream();
+	const error = newAssistantOutput(model, "", "error", "claude-bridge: direct pi-ai calls support only a single text user message with no tools");
+	queueMicrotask(() => endStream(stream, { type: "error", reason: "error", error }));
+	return stream;
+}
+
 async function runIsolatedSummary(
 	model: Model<any>,
 	context: Context,
@@ -382,12 +408,17 @@ async function runIsolatedSummary(
 		void sdkQuery?.interrupt().catch(() => {});
 		try { sdkQuery?.close(); } catch {}
 	};
+	const endAborted = () => {
+		debug("compact summary: aborted");
+		endStream(stream, { type: "error", reason: "aborted", error: newAssistantOutput(model, "", "aborted", "Operation aborted") });
+	};
 
 	try {
+		if (options?.signal?.aborted) return endAborted();
 		const promptText = extractUserPrompt(context.messages);
 		if (!promptText) throw new Error("runIsolatedSummary: one-off summary without a user prompt (last message is not user?)");
 		const cwd = sessionCwdFor(summarySessionFor(options?.signal) ?? options?.sessionId);
-		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
+		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable || bundledClaudeExecutable();
 		const cliModel = claudeCodeModelId(model, longContextSettings);
 		// Honour the caller's reasoning level, same mapping as the provider path.
 		const effort = effortForReasoning(model, options?.reasoning);
@@ -399,10 +430,16 @@ async function runIsolatedSummary(
 			options: {
 				cwd,
 				env: traceQueryStart(traceQueryId, { kind: "isolated-summary", callId: traceCallId, model: cliModel }, ccChildEnv(options?.env)),
-				settings: { autoMemoryEnabled: false },
+				// User settings as on the provider path (auth via env/apiKeyHelper, model
+				// routing), but no customizations: this is a one-off call with the caller's own
+				// prompt. --safe-mode drops CLAUDE.md, skills, plugins, hooks and custom output
+				// styles (managed policy still applies); outputStyle covers built-in ones such
+				// as "Concise"; --disable-slash-commands keeps a prompt that starts with "/" literal.
+				settings: { outputStyle: "default" },
+				extraArgs: { "safe-mode": null, "disable-slash-commands": null },
 				tools: [],
 				strictMcpConfig: true,
-				settingSources: [] as SettingSource[],
+				settingSources: ["user"] as SettingSource[],
 				skills: [],
 				persistSession: false,
 				systemPrompt: context.systemPrompt,
@@ -423,6 +460,7 @@ async function runIsolatedSummary(
 		let assistantText = "";
 		let finalText = "";
 		let errorText: string | undefined;
+		let usage: SdkUsage | undefined;
 		let firstEventLogged = false;
 
 		for await (const message of sdkQuery) {
@@ -438,17 +476,13 @@ async function runIsolatedSummary(
 				}
 			} else if (message.type === "result") {
 				logServedContextWindow("compact summary", message, model);
+				usage = message.usage;
 				errorText = resultErrorText(message);
 				if (!errorText && message.subtype === "success") finalText = message.result || assistantText;
 			}
 		}
 
-		if (wasAborted) {
-			const output = newAssistantOutput(model, "", "aborted", "Operation aborted");
-			debug("compact summary: aborted");
-			endStream(stream, { type: "error", reason: "aborted", error: output });
-			return;
-		}
+		if (wasAborted) return endAborted();
 
 		const text = finalText || assistantText;
 		if (errorText || !text.trim()) {
@@ -459,8 +493,12 @@ async function runIsolatedSummary(
 		}
 
 		debug(`compact summary: done textLen=${text.length}`);
-		endStream(stream, { type: "done", reason: "stop", message: newAssistantOutput(model, text, "stop") });
+		const output = newAssistantOutput(model, text, "stop");
+		if (usage) recordUsage(output, usage, model, null);
+		endStream(stream, { type: "done", reason: "stop", message: output });
 	} catch (err) {
+		// Closing the query on abort can reject the iteration.
+		if (wasAborted) return endAborted();
 		const msg = errorMessage(err);
 		debug("runIsolatedSummary threw; pushing terminal error", err);
 		endStream(stream, { type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) });
@@ -476,6 +514,9 @@ interface SyncResult {
 	targetSessionId: string;
 	created: boolean;
 	forkAt?: string;
+	/** UUID of the trailing user prompt written into the session file for Claude
+	 *  Code's interrupted-prompt resume, when priors ended at a user/tool_result record. */
+	inlinePromptUuid?: string;
 	recorded: Recording;
 	/** Identity token, retained until progress/completion commits this query. */
 	state: SessionState | null;
@@ -568,6 +609,7 @@ function syncSharedSession(
 	piSessionId: string | null,
 	traceCallId: string | undefined,
 	promptDigest: string,
+	inlinePrompt?: string | PromptBlock[],
 ): SyncResult {
 	let state = sessionStateFor(piSessionId);
 	const before = state;
@@ -589,10 +631,16 @@ function syncSharedSession(
 	const cwdChanged = Boolean(state && safeRealpath(state.cwd) !== safeRealpath(cwd));
 	const promptChanged = Boolean(state && state.promptDigest !== promptDigest);
 	if (promptChanged) debug(`sync: system prompt changed; importing pi history ${sessionTag(piSessionId)}`);
-	const row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
+	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
 		: cwdChanged ? 5
 		: compared.equal && !state.dirtyTail ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
-	const reason = piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
+	const lastPrior = inlinePrompt === undefined ? undefined : [...priors].reverse().find((m) => m.role !== "assistant" || m.content.length > 0);
+	const mayInline = lastPrior !== undefined && lastPrior.role !== "assistant";
+	// An inline prompt needs a fresh file: reuse may include a later CC reply,
+	// and a fork's resumeSessionAt suppresses interrupted-prompt resume (#274).
+	const writeInlinePrefix = mayInline && (row === 4 || row === 6);
+	if (writeInlinePrefix) row = compared.cutCount ? 7 : 5;
+	const reason = writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
 		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
 		: row === 4 ? "equal-digests" : state.dirtyTail && compared.equal ? "dirty-tail" : "history-difference";
 	const decision = (path: string, after: string) => {
@@ -612,7 +660,8 @@ function syncSharedSession(
 	const session = createSession({ projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR, model: modelId });
 	const targetSessionId = session.sessionId;
 	let recorded: Recording;
-	let records = 0;
+	let prefix: ReturnType<typeof readTranscript> = [];
+	let parentUuid: string | undefined;
 	if (row === 6 || row === 7) {
 		const transcript = readTranscript(state!);
 		const cut = resolveRecordingCut(transcript, state!, compared.cutCount);
@@ -625,20 +674,28 @@ function syncSharedSession(
 		const replaced = transcript.slice(cut.index + 1);
 		const suffix = importHistory(session, rest, customToolNameToSdk, collectCarriedAttachments(replaced), recordedToolResults(replaced, state!.digests, rest));
 		recorded = { digests: [...recorded.digests, ...suffix.digests], uuids: [...recorded.uuids, ...suffix.uuids], cuttable: [...recorded.cuttable, ...suffix.cuttable] };
-		records = savePrefixSession(session, transcript.slice(0, cut.index + 1), cut.uuid);
+		prefix = transcript.slice(0, cut.index + 1);
+		parentUuid = cut.uuid;
 	} else {
 		// Nothing is kept, but the old transcript's @file expansions and tool results
 		// still belong to messages pi kept unchanged.
 		const transcript = state ? readTranscript(state) : [];
 		recorded = importHistory(session, priors, customToolNameToSdk, collectCarriedAttachments(transcript), recordedToolResults(transcript, state?.digests ?? [], priors));
-		session.save();
-		records = session.records.length;
 	}
+	// History repair can move results ahead of a steer or drop an unmatched
+	// result. Decide from the records CC will read, not the last pi message.
+	let inlinePromptUuid: string | undefined;
+	if (mayInline) {
+		const tail = [...prefix, ...session.records].reverse().find((r) => r.type === "user" || r.type === "assistant");
+		if (tail?.type === "user") inlinePromptUuid = session.addUserMessage(inlinePrompt);
+	}
+	if (!parentUuid) session.save();
+	const records = parentUuid ? savePrefixSession(session, prefix, parentUuid) : session.records.length;
 	if (records) verifyWrittenSession(session.jsonlPath, targetSessionId, records, cwd);
 	decision(row === 7 ? "prefix-write" : records ? "rebuild" : "clean-start", targetSessionId);
 	traceEvent("rebuild-written", { callId: traceCallId, piSessionId: piSessionId ?? null, ccSessionAfter: targetSessionId, records });
 	debugSessionPaths(targetSessionId.slice(0, 8), cwd, session.jsonlPath);
-	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, recorded, state };
+	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, ...(inlinePromptUuid ? { inlinePromptUuid } : {}), recorded, state };
 }
 
 // The SDK's query(), or a test double (see setQuery).
@@ -940,11 +997,6 @@ function mapStopReason(reason: string | undefined): "stop" | "length" | "toolUse
 	}
 }
 
-function parsePartialJson(input: string, fallback: Record<string, unknown>): Record<string, unknown> {
-	if (!input) return fallback;
-	try { return JSON.parse(input); } catch { return fallback; }
-}
-
 
 // --- Provider: streaming function ---
 //
@@ -1149,12 +1201,14 @@ function processStreamEvent(
 				return;
 			}
 			c.turnToolCallIds.push(event.content_block.id);
-			c.turnBlocks.push({
+			const block = {
 				type: "toolCall", id: event.content_block.id,
 				name: piName,
 				arguments: (event.content_block.input as Record<string, unknown>) ?? {},
-				partialJson: "", index: event.index,
-			});
+				index: event.index,
+			};
+			c.turnBlocks.push(block);
+			c.turnToolArgStreams.set(block, new ToolCallArgumentsStream());
 			c.currentPiStream!.push({ type: "toolcall_start", contentIndex: c.turnBlocks.length - 1, partial: c.turnOutput });
 		} else {
 			debug("processStreamEvent: unhandled content_block_start type", event.content_block?.type);
@@ -1173,9 +1227,13 @@ function processStreamEvent(
 			block.thinking += event.delta.thinking;
 			c.currentPiStream!.push({ type: "thinking_delta", contentIndex: index, delta: event.delta.thinking, partial: c.turnOutput });
 		} else if (event.delta?.type === "input_json_delta" && block.type === "toolCall") {
-			block.partialJson += event.delta.partial_json;
-			block.arguments = parsePartialJson(block.partialJson, block.arguments);
-			c.currentPiStream!.push({ type: "toolcall_delta", contentIndex: index, delta: event.delta.partial_json, partial: c.turnOutput });
+			const delta = event.delta.partial_json ?? "";
+			const argStream = c.turnToolArgStreams.get(block);
+			if (argStream) {
+				const parsed = argStream.append(delta);
+				if (argStream.text) block.arguments = parsed;
+			}
+			c.currentPiStream!.push({ type: "toolcall_delta", contentIndex: index, delta, partial: c.turnOutput });
 		} else if (event.delta?.type === "signature_delta" && block.type === "thinking") {
 			block.thinkingSignature = (block.thinkingSignature ?? "") + event.delta.signature;
 		} else {
@@ -1195,6 +1253,8 @@ function processStreamEvent(
 			c.currentPiStream!.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: c.turnOutput });
 		} else if (block.type === "toolCall") {
 			c.turnSawToolCall = true;
+			const argStream = c.turnToolArgStreams.get(block);
+			c.turnToolArgStreams.delete(block);
 			// CC's finished tool_use (already in assistantSteps) carries the input it
 			// runs and records, e.g. "5" converted for an integer param. Copied so pi
 			// can change its arguments without changing the recorded step.
@@ -1203,9 +1263,14 @@ function processStreamEvent(
 			if (finished) block.arguments = { ...finished.arguments };
 			else {
 				debug(`WARNING: Claude Code's finished tool_use ${block.id} did not arrive before content_block_stop; keeping the streamed arguments`);
-				block.arguments = mapToolArgs(block.name, parsePartialJson(block.partialJson, block.arguments));
+				if (argStream?.text) {
+					const { arguments: parsed, argumentsError } = argStream.finish();
+					block.arguments = mapToolArgs(block.name, parsed);
+					if (argumentsError) block.argumentsError = argumentsError;
+				} else {
+					block.arguments = mapToolArgs(block.name, block.arguments);
+				}
 			}
-			delete block.partialJson;
 			c.currentPiStream!.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: c.turnOutput });
 		}
 		return;
@@ -1256,6 +1321,7 @@ function dropUnfinishedStreamBlocks(c: QueryContext, why: string): void {
 		// `index` is deleted at content_block_stop, so it marks a block that never closed.
 		if (c.turnBlocks[i].index === undefined) continue;
 		dropped.push(`${c.turnBlocks[i].type}${c.turnBlocks[i].id ? `[${c.turnBlocks[i].id}]` : ""}`);
+		c.turnToolArgStreams.delete(c.turnBlocks[i]);
 		c.turnBlocks.splice(i, 1);
 	}
 	if (!dropped.length) return;
@@ -1274,6 +1340,7 @@ function dropUnfinishedStreamBlocks(c: QueryContext, why: string): void {
  *  rejects a repeated start, so it would need a change there to drive this provider. */
 function dropAbandonedStreamBlocks(c: QueryContext, why: string): void {
 	const dropped = c.turnBlocks.splice(c.turnStreamBlockStart);
+	for (const block of dropped) c.turnToolArgStreams.delete(block);
 	c.turnAssistantIds = c.turnAssistantIds.filter((id) => id !== c.turnStreamMessageId);
 	debug(`dropAbandonedStreamBlocks: ${why}; dropped ${dropped.length} blocks from ${c.turnStreamMessageId} types=${dropped.map((b: any) => b.type).join(",")}`);
 	c.turnToolCallIds = [];
@@ -1952,29 +2019,28 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// after compaction), the session's mark is the only sign of the rewrite.
 		const historyRewritten = rewrittenUnderQuery || (piSessionId !== null && historyRewrittenBySession.has(piSessionId));
 		const promptDigest = createHash("sha256").update(JSON.stringify([providerSettings.systemPromptPreset ?? null, systemPromptText ?? ""])).digest("hex");
-		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest);
+		const promptBlocks = extractUserPromptBlocks(context.messages);
+		let promptText = extractUserPrompt(context.messages) ?? "";
+		if (!promptText && !promptBlocks && (historyRewritten || unparkedToolResult)) {
+			promptText = historyRewritten ? CONTINUE_AFTER_REWRITE_PROMPT : CONTINUE_AFTER_RESUME_PROMPT;
+			debug(`provider: ${historyRewritten ? "continuing the turn after a rewritten history" : "resuming the turn at a tool result with no parked query"}, ${context.messages.length} msgs`);
+		}
+
+		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
+		const executable = claudeExecutable || bundledClaudeExecutable();
+		// After a user or tool-result record, opening on stdin makes CC insert a
+		// synthetic "No response requested." assistant reply. Write the prompt into
+		// the transcript instead and let the bundled CC resume it (#274). An
+		// alternate binary keeps the stdin path; it may not support this contract.
+		const prompt = promptBlocks ?? promptText;
+		const inlinePrompt = !claudeExecutable && prompt && canResumeInline(prompt) ? prompt : undefined;
+		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, inlinePrompt);
 		if (syncResult.created) createdBeforeLaunch = { id: syncResult.targetSessionId, cwd };
 		// This query starts from the history pi has now: consume this session's
 		// armed rewrite — a sibling pi session's stays armed for its own queries.
 		if (piSessionId) historyRewrittenBySession.delete(piSessionId);
-		const { sessionId: resumeSessionId } = syncResult;
+		const { sessionId: resumeSessionId, inlinePromptUuid } = syncResult;
 		const recording = queryCtx.recording = new LiveRecording(syncResult.recorded, nonSystemMessages(context.messages));
-		const promptBlocks = extractUserPromptBlocks(context.messages);
-		let promptText = extractUserPrompt(context.messages) ?? "";
-
-		// A turn continuing past a rewrite ends at its tool result, not at a
-		// prompt, so say what happened rather than falling into the empty-prompt
-		// recovery below — that one is for a shape we do not expect, and this is one
-		// we do. The rebuilt session already ends with the tool result, placed after
-		// the tool call it answers.
-		if (historyRewritten && !promptText && !promptBlocks) {
-			promptText = CONTINUE_AFTER_REWRITE_PROMPT;
-			debug(`provider: continuing the turn after a rewritten history, ${context.messages.length} msgs rebuilt`);
-		}
-		if (unparkedToolResult && !promptText && !promptBlocks) {
-			promptText = CONTINUE_AFTER_RESUME_PROMPT;
-			debug(`provider: resuming the turn at a tool result with no parked query, ${context.messages.length} msgs`);
-		}
 
 		// Guard: empty prompt means the last context message isn't a user message.
 		// This should never happen with per-query state — dump diagnostics if it does.
@@ -1998,7 +2064,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// first result — consumeQuery ends the stream explicitly instead, or the
 		// query would never terminate.
 		const promptStream = makePromptStream();
-		const promptUuid = randomUUID();
+		const stdinPromptUuid = randomUUID();
+		const promptUuid = inlinePromptUuid ?? stdinPromptUuid;
 		// A durable tool-result continuation has no user slot. Its synthetic
 		// instruction belongs to the following assistant's boundary, not the
 		// imported prior result: cuts before that assistant stop before the prompt.
@@ -2007,8 +2074,10 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// a stdin write does not prove CC persisted its record.
 		recording.users(context.messages, turnStart(context.messages), promptUuid, false, false);
 		queryCtx.turnOpener = promptUuid;
-		void promptStream.push({ ...userMessage(promptBlocks ?? [{ type: "text", text: promptText }]), uuid: promptUuid })
-			.catch((error) => debug(`provider: initial prompt push rejected:`, error));
+		if (!inlinePromptUuid) {
+			void promptStream.push({ ...userMessage(promptBlocks ?? [{ type: "text", text: promptText }]), uuid: stdinPromptUuid })
+				.catch((error) => debug(`provider: initial prompt push rejected:`, error));
+		}
 		queryCtx.promptStream = promptStream;
 		const mcpServers = buildMcpServers(mcpTools, queryCtx);
 
@@ -2017,7 +2086,6 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// token overhead. --strict-mcp-config tells the binary to use ONLY mcpServers passed
 		// programmatically and ignore filesystem MCP entries.
 		const strictMcpConfigEnabled = providerSettings.strictMcpConfig !== false;
-		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 
 		const effort = effortForReasoning(model, options?.reasoning);
 		const thinking = thinkingForReasoning(model, options?.reasoning);
@@ -2037,11 +2105,18 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// also autocompact would double-flush the prompt cache and races pi's
 		// threshold with CC's, including CC's anti-thrashing guard (issue #8).
 		// Manual /compact in CC still works (we never invoke it).
+		const baseEnv = ccChildEnv({
+			...options?.env,
+			CLAUDE_CODE_RESUME_INTERRUPTED_TURN: inlinePromptUuid ? "1" : "",
+			CLAUDE_CODE_RESUME_PROMPT: "",
+		});
+		// CC_CHILD_ENV ages every interrupted turn out (MAX_AGE_MS=1, #145); lift it
+		// only for queries we explicitly want Claude Code to resume (#274).
 		const childEnv = traceQueryStart(traceQueryId, {
 			kind: "provider", callId: traceCallId, piSessionId, reentrant: isReentrant, resume: resumeSessionId ?? null,
 			model: cliModel, effort: effort ?? null, servedToolNames: Object.fromEntries(customToolNameToSdk), mcpTools: mcpTools.map((t) => t.name),
 			signal: traceSignalId(options?.signal), digests: { systemPrompt: systemPromptText }, systemPromptPreset: providerSettings.systemPromptPreset ?? null,
-		}, ccChildEnv(options?.env));
+		}, inlinePromptUuid ? { ...baseEnv, CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" } : baseEnv);
 		const cliDebug = makeCliDebugOptions("provider");
 		const childProcess = new QueryProcess(cliDebug.stderr);
 		const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
@@ -2084,7 +2159,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			// --session-id names a fresh launch or a fork's target; a prewritten
 			// import resumes its own id, and CC rejects --session-id beside it.
 			...(syncResult.created && (!resumeSessionId || syncResult.forkAt) ? { sessionId: syncResult.targetSessionId } : {}),
-			...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
+			...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
 			...cliDebug,
 			spawnClaudeCodeProcess: childProcess.spawn,
 		};
@@ -2310,7 +2385,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 	pi.on("session_start", (event, ctx) => {
-		piUI = ctx.ui;
+		if (ctx.ui && ctx.hasUI !== false) piUI = ctx.ui;
 		rememberSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
 			clearSession(`session_start:${event.reason}`);
@@ -2408,9 +2483,7 @@ export default function (pi: ExtensionAPI) {
 		apiKey: "not-used",
 		api: "claude-bridge",
 		models: registeredModels,
-		// Cast: the Provider interface passes a TranscriptContext; the bridge takes plain
-		// Context models (toBridgeContext normalizes at the stream entry points).
-		streamSimple: streamProvider as any,
+		streamSimple: streamProvider,
 	};
 	if (!g[ACTIVE_STREAM_SIMPLE_KEY]) {
 		// First instance: store our streamSimple and register.
@@ -2428,4 +2501,11 @@ export default function (pi: ExtensionAPI) {
 			pi.registerProvider(PROVIDER_ID, providerConfig);
 		});
 	}
+
+	// Extensions that call pi-ai's complete()/stream() directly resolve the api id in
+	// pi-ai's own registry, which pi.registerProvider doesn't fill. One process-wide
+	// entry, never removed (/reload clears the registry itself): streamDirectCall
+	// holds no session state, so the latest activation's copy serves every session,
+	// including ones that outlive it. Its config (executable, long context) wins too.
+	registerApiProvider({ api: "claude-bridge", stream: streamDirectCall, streamSimple: streamDirectCall });
 }
