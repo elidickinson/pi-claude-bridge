@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Add: `provider.waitForUsageReset` waits out a subscription limit** — Off by default. When on, a turn that fails on a subscription limit is retried after the limit resets, as Claude Code's own auto-continue does.
+
 ## 0.13.2 — 2026-11-30
 
 - **Fix: no multi-second delay before each query on Linux (#287)** — To work around an issue in the upstream Agent SDK, the bridge now finds Claude Code's bundled binary itself and memoizes it. Thanks @MiguezPablo.
