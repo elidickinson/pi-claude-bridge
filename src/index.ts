@@ -8,10 +8,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname } from "path";
 import { PROVIDER_ID, messageContentToText } from "./convert.js";
+import { accountClaudeDir, accountStateKey, createAccountContext, resolveAccountDefinitions, type AccountContext } from "./accounts.js";
 import { QueryProcess } from "./query-process.js";
 import { readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
 import { debugLogPath, diagLogPath } from "./log-paths.js";
-import { applyLongContext, buildModels, claudeCodeModelId, extraUsageByChoice, type LongContextSettings } from "./models.js";
+import { buildModels, claudeCodeModelId, extraUsageByChoice } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
@@ -49,10 +50,43 @@ function diagDump(label: string, data: Record<string, unknown>) {
 // see the "--- Provider ---" block in activate() below.
 const ACTIVE_STREAM_SIMPLE_KEY = Symbol.for("claude-bridge:activeStreamSimple");
 
-// MODELS is buildModels(getModels("anthropic")) — projection kept in models.js.
-const MODELS = buildModels(getModels("anthropic"));
-let providerSettings: NonNullable<Config["provider"]> = {};
-let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false };
+// The pi-ai anthropic catalog (projection kept in models.js), before any account's
+// long-context overrides.
+const CATALOG = buildModels(getModels("anthropic"));
+
+// One AccountContext per provider id (src/accounts.ts), built at activation. Every
+// path that spawns Claude Code or keeps a session mirror for an account reads its
+// own settings from here: two accounts never share a CLAUDE_CONFIG_DIR, a plan
+// setting or a registered model list.
+const accounts = new Map<string, AccountContext>();
+let accountList: AccountContext[] = [];
+let defaultAccount: AccountContext | undefined;
+
+/** The account behind a provider id. Unknown ids (and the bridge's own one-off
+ *  paths, which carry no provider of their own) fall back to the default account:
+ *  a single-account install has no other. */
+function accountFor(providerId: string | null | undefined): AccountContext {
+	const found = providerId ? accounts.get(providerId) : undefined;
+	if (found) return found;
+	// Before activation (a unit test driving consumeQuery directly), build the
+	// single default account from the ambient settings: the same context a
+	// single-account activation produces, so no path needs a special case.
+	if (!defaultAccount) installAccounts({});
+	return defaultAccount!;
+}
+
+/** Build the account contexts from a config. Registration and every later lookup
+ *  read the same list, so a provider id in /model always has its account. */
+function installAccounts(config: Config): void {
+	accounts.clear();
+	for (const definition of resolveAccountDefinitions(config)) {
+		const account = createAccountContext(definition, config.provider, CATALOG);
+		accounts.set(account.id, account);
+	}
+	accountList = [...accounts.values()];
+	defaultAccount = accountList[0];
+	if (!defaultAccount) throw new Error("claude-bridge: no account could be built from config");
+}
 
 // --- Session persistence ---
 
@@ -90,15 +124,18 @@ const knownSessionIds = sessionRegistry.known;
  *  session reads its persisted pointer on first use (restart, /reload).
  *  Unattributed calls (a host that omits options.sessionId) cannot safely share a
  *  mirror, so they have none and always import independently. */
-function sessionStateFor(piSessionId: string | null | undefined): SessionState | null {
+function sessionStateFor(account: AccountContext, piSessionId: string | null | undefined): SessionState | null {
 	if (piSessionId == null) return null;
-	if (!loadedSessionStates.has(piSessionId)) {
-		knownSessionIds.add(piSessionId);
-		const stored = loadSessionState(piSessionId, (message) => diagDump("session_state_rejected", { piSessionId, message }));
-		loadedSessionStates.add(piSessionId);
-		if (stored) sharedSessions.set(piSessionId, stored);
+	// One mirror per pi session per account: the same pi session can talk to two
+	// accounts (a model switch), and each keeps its own Claude Code conversation.
+	const key = accountStateKey(account, piSessionId);
+	if (!loadedSessionStates.has(key)) {
+		knownSessionIds.add(key);
+		const stored = loadSessionState(key, (message) => diagDump("session_state_rejected", { piSessionId, account: account.id, message }));
+		loadedSessionStates.add(key);
+		if (stored) sharedSessions.set(key, stored);
 	}
-	return sharedSessions.get(piSessionId) ?? null;
+	return sharedSessions.get(key) ?? null;
 }
 
 /** A pi fork or clone starts from its parent's state, dirty, so its first turn
@@ -114,18 +151,23 @@ function inheritSessionState(parentFile: string, piSessionId: string): void {
 	}
 	const header = JSON.parse(text.split("\n", 1)[0]);
 	if (header?.type !== "session" || typeof header.id !== "string") throw new Error(`no session header in ${parentFile}`);
-	const parent = sessionStateFor(header.id);
-	if (!parent) return;
-	setSessionStateFor(piSessionId, { ...parent, ...copyRecording(parent), dirtyTail: true });
-	debug(`session_start:fork: inherited ${parent.ccSessionId} from piSession=${header.id} ${sessionTag(piSessionId)}`);
+	// Every account the parent used: the fork inherits each of its conversations,
+	// not only the one that happened to be active last.
+	for (const account of accountList) {
+		const parent = sessionStateFor(account, header.id);
+		if (!parent) continue;
+		setSessionStateFor(account, piSessionId, { ...parent, ...copyRecording(parent), dirtyTail: true });
+		debug(`session_start:fork: inherited ${parent.ccSessionId} from piSession=${header.id} account=${account.id} ${sessionTag(piSessionId)}`);
+	}
 }
 
-/** Replace (or plant) the mirror for `piSessionId`. */
-function setSessionStateFor(piSessionId: string, state: SessionState | null): void {
-	knownSessionIds.add(piSessionId);
-	loadedSessionStates.add(piSessionId);
-	if (state === null) sharedSessions.delete(piSessionId);
-	else sharedSessions.set(piSessionId, state);
+/** Replace (or plant) this account's mirror for `piSessionId`. */
+function setSessionStateFor(account: AccountContext, piSessionId: string, state: SessionState | null): void {
+	const key = accountStateKey(account, piSessionId);
+	knownSessionIds.add(key);
+	loadedSessionStates.add(key);
+	if (state === null) sharedSessions.delete(key);
+	else sharedSessions.set(key, state);
 }
 
 // pi replaced one of its sessions' history (compact, tree) rather than appending
@@ -159,13 +201,19 @@ function markRebuildForSession(piSession: string | null, event: string): void {
 	// The rewriting session's own mirror: the rewrite changed the history it was
 	// built from, so its next sync must REBUILD rather than REUSE. Every other
 	// session's mirror stays untouched — its conversation was never rewritten.
-	const state = piSession != null ? sharedSessions.get(piSession) : undefined;
-	if (!state) {
-		debug(`${event}: history rewritten, no session to mark yet ${sessionTag(piSession)}`);
-	} else {
-		state.dirtyTail = true;
-		debug(`${event}: marking dirtyTail on session ${state.ccSessionId.slice(0, 8)} ${sessionTag(piSession)}`);
+	// A rewrite event names a pi session, not the account that served it, so every
+	// account's mirror of that session is marked: the accounts without one have
+	// nothing to mark, and a parked query is only ever the serving account's.
+	let marked = 0;
+	if (piSession != null) {
+		for (const [key, state] of sharedSessions) {
+			if (key !== piSession && !key.endsWith(`:${piSession}`)) continue;
+			state.dirtyTail = true;
+			marked++;
+			debug(`${event}: marking dirtyTail on session ${state.ccSessionId.slice(0, 8)} key=${key}`);
+		}
 	}
+	if (!marked) debug(`${event}: history rewritten, no session to mark yet ${sessionTag(piSession)}`);
 	// Arming parked contexts cannot wait for delivery: the entry checks
 	// `resultCtx.historyStale`, and a rewrite usually lands *while* the query is
 	// parked (compaction runs inside pi's turn loop, not between provider calls).
@@ -231,7 +279,7 @@ function turnStart(messages: Context["messages"]): number {
 const sentTurns = new Map<string, { index: number; digests: string[]; texts: string[]; dropped: number }>();
 const DROPPED_TURNS_BEFORE_WARNING = 3;
 
-function noticeDroppedTurn(piSessionId: string, messages: Context["messages"]): void {
+function noticeDroppedTurn(piSessionId: string, messages: Context["messages"], bridgeProvider: string = PROVIDER_ID): void {
 	const start = turnStart(messages);
 	const previous = sentTurns.get(piSessionId);
 	const rewritten = historyRewrittenBySession.has(piSessionId);
@@ -240,7 +288,7 @@ function noticeDroppedTurn(piSessionId: string, messages: Context["messages"]): 
 	if (previous && start > previous.index && !rewritten) {
 		const missing = previous.digests.findIndex((digest, i) => {
 			const now = messages[previous.index + i];
-			return now?.role !== "user" || digestMessage(now) !== digest;
+			return now?.role !== "user" || digestMessage(now, bridgeProvider) !== digest;
 		});
 		if (missing !== -1) {
 			dropped = previous.dropped + 1;
@@ -257,7 +305,7 @@ function noticeDroppedTurn(piSessionId: string, messages: Context["messages"]): 
 	const turn = messages.slice(start) as UserMessage[];
 	sentTurns.set(piSessionId, {
 		index: start,
-		digests: turn.map(digestMessage),
+		digests: turn.map((message) => digestMessage(message, bridgeProvider)),
 		texts: turn.map((m) => (typeof m.content === "string" ? m.content : messageContentToText(m.content))),
 		dropped,
 	});
@@ -372,8 +420,21 @@ async function reportHeldRateLimit(c: QueryContext, model: Model<any>): Promise<
 /** `context` must already be in bridge shape (toBridgeContext). */
 function isolatedStreamFn(model: Model<any>, context: Context, options?: SimpleStreamOptions, traceCallId?: string): AssistantMessageEventStream {
 	const stream = createAssistantMessageEventStream();
-	void runIsolatedSummary(model, context, options, stream, traceCallId);
+	// A direct pi-ai call carries the caller's provider id, which may be a declared
+	// account's; the process fallback is the default account, never another one.
+	void runIsolatedSummary(accountFor(model.provider), model, context, options, stream, traceCallId);
 	return stream;
+}
+
+/** Environment for every Claude Code child this account spawns. The account's
+ *  CLAUDE_CONFIG_DIR is what selects the login and where the bridge reads session
+ *  files, so it is set here instead of trusting the ambient environment. */
+function childEnvFor(account: AccountContext, overrides: Record<string, string> = {}): NodeJS.ProcessEnv {
+	const env = ccChildEnv(overrides);
+	const dir = accountClaudeDir(account);
+	if (dir) env.CLAUDE_CONFIG_DIR = dir;
+	else delete env.CLAUDE_CONFIG_DIR;
+	return env;
 }
 
 /** Entry point for extensions that call pi-ai's complete()/stream() directly with a
@@ -394,6 +455,7 @@ function streamDirectCall(model: Model<any>, context: Context, options?: SimpleS
 }
 
 async function runIsolatedSummary(
+	account: AccountContext,
 	model: Model<any>,
 	context: Context,
 	options: SimpleStreamOptions | undefined,
@@ -418,8 +480,8 @@ async function runIsolatedSummary(
 		const promptText = extractUserPrompt(context.messages);
 		if (!promptText) throw new Error("runIsolatedSummary: one-off summary without a user prompt (last message is not user?)");
 		const cwd = sessionCwdFor(summarySessionFor(options?.signal) ?? options?.sessionId);
-		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable || bundledClaudeExecutable();
-		const cliModel = claudeCodeModelId(model, longContextSettings);
+		const claudeExecutable = account.providerSettings.pathToClaudeCodeExecutable || bundledClaudeExecutable();
+		const cliModel = claudeCodeModelId(model, account.longContextSettings);
 		// Honour the caller's reasoning level, same mapping as the provider path.
 		const effort = effortForReasoning(model, options?.reasoning);
 		const thinking = thinkingForReasoning(model, options?.reasoning);
@@ -429,7 +491,7 @@ async function runIsolatedSummary(
 			prompt: promptText,
 			options: {
 				cwd,
-				env: traceQueryStart(traceQueryId, { kind: "isolated-summary", callId: traceCallId, model: cliModel }, ccChildEnv(options?.env)),
+				env: traceQueryStart(traceQueryId, { kind: "isolated-summary", callId: traceCallId, model: cliModel, account: account.id }, childEnvFor(account, options?.env)),
 				// User settings as on the provider path (auth via env/apiKeyHelper, model
 				// routing), but no customizations: this is a one-off call with the caller's own
 				// prompt. --safe-mode drops CLAUDE.md, skills, plugins, hooks and custom output
@@ -555,6 +617,7 @@ function prefixRecording(recorded: Recording, count: number): Recording {
 // shouldn't block the user. Pure logic is in session-verify.js; this wrapper
 // fans each warning out to debug log + piUI notify + diagDump.
 function verifyWrittenSession(
+	account: AccountContext,
 	jsonlPath: string,
 	expectedSessionId: string,
 	expectedRecordCount: number,
@@ -565,12 +628,12 @@ function verifyWrittenSession(
 		debug(`WARNING session verify: ${msg}`);
 		piUI?.notify(
 			`Session file issue: ${msg}\n` +
-			`cwd=${cwd} realpath=${safeRealpath(cwd)} CLAUDE_CONFIG_DIR=${process.env.CLAUDE_CONFIG_DIR ?? "(unset)"}\n` +
+			`cwd=${cwd} realpath=${safeRealpath(cwd)} CLAUDE_CONFIG_DIR=${accountClaudeDir(account) ?? "(unset)"}\n` +
 			`Please copy and paste this message into a new issue at https://github.com/elidickinson/pi-claude-bridge/issues/new` +
 			(DEBUG ? ` and attach ${debugLogPath()}` : ` (rerun with CLAUDE_BRIDGE_DEBUG=1 to capture a debug log)`),
 			"warning",
 		);
-		diagDump("session_verify_fail", { msg, jsonlPath, cwd, realpath: safeRealpath(cwd), claudeConfigDir: process.env.CLAUDE_CONFIG_DIR ?? null });
+		diagDump("session_verify_fail", { msg, jsonlPath, cwd, account: account.id, realpath: safeRealpath(cwd), claudeConfigDir: accountClaudeDir(account) ?? null });
 	}
 }
 
@@ -581,7 +644,7 @@ function safeRealpath(p: string): string {
 // Diagnostic snapshot of where a session file was just written. Catches the
 // class of bugs where pi writes to ~/.claude/projects/<X> but CC SDK reads
 // from ~/.claude/projects/<Y> (symlinks, CLAUDE_CONFIG_DIR, hash mismatch).
-function debugSessionPaths(label: string, cwd: string, jsonlPath: string): void {
+function debugSessionPaths(account: AccountContext, label: string, cwd: string, jsonlPath: string): void {
 	if (!DEBUG) return;
 	const realCwd = safeRealpath(cwd);
 	let fileSize: number | null = null;
@@ -595,7 +658,7 @@ function debugSessionPaths(label: string, cwd: string, jsonlPath: string): void 
 	if (realCwd !== cwd) debug(`${label}: realpath(cwd)=${realCwd} (DIFFERS — symlink-resolved path is what CC SDK uses)`);
 	debug(`${label}: jsonlPath=${jsonlPath}`);
 	debug(`${label}: fileExists=${fileExists}${fileSize != null ? ` size=${fileSize}` : ""}`);
-	debug(`${label}: env.CLAUDE_CONFIG_DIR=${process.env.CLAUDE_CONFIG_DIR ?? "(unset)"} HOME=${process.env.HOME ?? "(unset)"}`);
+	debug(`${label}: account=${account.id} CLAUDE_CONFIG_DIR=${accountClaudeDir(account) ?? "(unset)"} HOME=${process.env.HOME ?? "(unset)"}`);
 }
 
 // Compare pi's values, then retain CC's own records up to the last valid cut.
@@ -610,21 +673,22 @@ function syncSharedSession(
 	traceCallId: string | undefined,
 	promptDigest: string,
 	inlinePrompt?: string | PromptBlock[],
+	account: AccountContext = accountFor(null),
 ): SyncResult {
-	let state = sessionStateFor(piSessionId);
+	let state = sessionStateFor(account, piSessionId);
 	const before = state;
 	const history = nonSystemMessages(messages);
 	const priors = history.slice(0, turnStart(history));
-	const compared = state ? compareHistory(digestMessages(priors), state) : { commonPrefix: 0, cutCount: 0, equal: false };
+	const compared = state ? compareHistory(digestMessages(priors, account.id), state) : { commonPrefix: 0, cutCount: 0, equal: false };
 	let missingFile = false;
 	if (state) {
-		try { statSync(getSessionPath(state.ccSessionId, state.cwd, process.env.CLAUDE_CONFIG_DIR)); }
+		try { statSync(getSessionPath(state.ccSessionId, state.cwd, accountClaudeDir(account))); }
 		catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 			missingFile = true;
 			debug(`sync: missing transcript ${state.ccSessionId} in recorded cwd=${state.cwd}; importing pi history`);
-			setSessionStateFor(piSessionId!, null);
-			deleteSessionState(piSessionId!);
+			setSessionStateFor(account, piSessionId!, null);
+			deleteSessionState(accountStateKey(account, piSessionId!));
 			state = null;
 		}
 	}
@@ -657,7 +721,7 @@ function syncSharedSession(
 		return { sessionId: state!.ccSessionId, targetSessionId: state!.ccSessionId, created: false, recorded: copyRecording(state!), state };
 	}
 	if (state) traceSnapshot({ callId: traceCallId, ccSession: state.ccSessionId, cwd: state.cwd, reason: "rebuild-rotate", writer: "no-known-writer" }, true);
-	const session = createSession({ projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR, model: modelId });
+	const session = createSession({ projectPath: cwd, claudeDir: accountClaudeDir(account), model: modelId });
 	const targetSessionId = session.sessionId;
 	let recorded: Recording;
 	let prefix: ReturnType<typeof readTranscript> = [];
@@ -672,7 +736,7 @@ function syncSharedSession(
 		}
 		const rest = priors.slice(compared.cutCount);
 		const replaced = transcript.slice(cut.index + 1);
-		const suffix = importHistory(session, rest, customToolNameToSdk, collectCarriedAttachments(replaced), recordedToolResults(replaced, state!.digests, rest));
+		const suffix = importHistory(session, rest, customToolNameToSdk, collectCarriedAttachments(replaced), recordedToolResults(replaced, state!.digests, rest), account.id);
 		recorded = { digests: [...recorded.digests, ...suffix.digests], uuids: [...recorded.uuids, ...suffix.uuids], cuttable: [...recorded.cuttable, ...suffix.cuttable] };
 		prefix = transcript.slice(0, cut.index + 1);
 		parentUuid = cut.uuid;
@@ -680,7 +744,7 @@ function syncSharedSession(
 		// Nothing is kept, but the old transcript's @file expansions and tool results
 		// still belong to messages pi kept unchanged.
 		const transcript = state ? readTranscript(state) : [];
-		recorded = importHistory(session, priors, customToolNameToSdk, collectCarriedAttachments(transcript), recordedToolResults(transcript, state?.digests ?? [], priors));
+		recorded = importHistory(session, priors, customToolNameToSdk, collectCarriedAttachments(transcript), recordedToolResults(transcript, state?.digests ?? [], priors), account.id);
 	}
 	// History repair can move results ahead of a steer or drop an unmatched
 	// result. Decide from the records CC will read, not the last pi message.
@@ -691,10 +755,10 @@ function syncSharedSession(
 	}
 	if (!parentUuid) session.save();
 	const records = parentUuid ? savePrefixSession(session, prefix, parentUuid) : session.records.length;
-	if (records) verifyWrittenSession(session.jsonlPath, targetSessionId, records, cwd);
+	if (records) verifyWrittenSession(account, session.jsonlPath, targetSessionId, records, cwd);
 	decision(row === 7 ? "prefix-write" : records ? "rebuild" : "clean-start", targetSessionId);
-	traceEvent("rebuild-written", { callId: traceCallId, piSessionId: piSessionId ?? null, ccSessionAfter: targetSessionId, records });
-	debugSessionPaths(targetSessionId.slice(0, 8), cwd, session.jsonlPath);
+	traceEvent("rebuild-written", { callId: traceCallId, piSessionId: piSessionId ?? null, account: account.id, ccSessionAfter: targetSessionId, records });
+	debugSessionPaths(account, targetSessionId.slice(0, 8), cwd, session.jsonlPath);
 	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, ...(inlinePromptUuid ? { inlinePromptUuid } : {}), recorded, state };
 }
 
@@ -706,6 +770,24 @@ export const __test = {
 	setQuery(fn: typeof query | null) {
 		queryImpl = fn ?? query;
 	},
+	/** Build the account contexts from a config, as activation does. */
+	installAccounts(config: Config): string[] {
+		installAccounts(config);
+		return accountList.map((account) => account.id);
+	},
+	getAccount(id: string): AccountContext | undefined {
+		return accounts.get(id);
+	},
+	get accounts(): AccountContext[] {
+		return accountList;
+	},
+	childEnvFor(id: string): NodeJS.ProcessEnv {
+		return childEnvFor(accountFor(id));
+	},
+	/** The streamSimple this account's provider is registered with. */
+	streamFor(id: string) {
+		return (model: Model<any>, context: Context, options?: SimpleStreamOptions) => streamClaudeAgentSdk(accountFor(id), model, context, options);
+	},
 	resetSharedSession(piSessionId?: string) {
 		// No id: full reset (the pre-map semantics — tests start from a blank slate),
 		// including the persisted pointers of ids this process used, and only those.
@@ -715,8 +797,11 @@ export const __test = {
 			sharedSessions.clear();
 			loadedSessionStates.clear();
 		} else {
-			setSessionStateFor(piSessionId, null);
-			deleteSessionState(piSessionId);
+			const account = defaultAccount ?? accountList[0];
+			if (account) {
+				setSessionStateFor(account, piSessionId, null);
+				deleteSessionState(accountStateKey(account, piSessionId));
+			}
 		}
 		historyRewrittenBySession.clear();
 		sentTurns.clear();
@@ -735,11 +820,11 @@ export const __test = {
 	get activeQueryContexts() {
 		return activeQueryContexts;
 	},
-	setSharedSession(piSessionId: string, state: SessionState | null) {
-		setSessionStateFor(piSessionId, state);
+	setSharedSession(piSessionId: string, state: SessionState | null, accountId?: string) {
+		setSessionStateFor(accountFor(accountId), piSessionId, state);
 	},
-	getSharedSession(piSessionId: string) {
-		return sessionStateFor(piSessionId);
+	getSharedSession(piSessionId: string, accountId?: string) {
+		return sessionStateFor(accountFor(accountId), piSessionId);
 	},
 	setPiUI(ui: ExtensionUIContext | null) {
 		piUI = ui;
@@ -857,12 +942,15 @@ function closeSessionQueries(piSessionId: string): void {
  *  repeat across sessions whenever one copies another's history (a fork, a worker
  *  seeded from its host), so an id alone could deliver one session's turn into
  *  another's Claude Code query. */
-function contextForToolResults(results: McpResult[], piSessionId: string | null): QueryContext | undefined {
+function contextForToolResults(results: McpResult[], piSessionId: string | null, accountId?: string): QueryContext | undefined {
 	for (const result of results) {
 		const id = result.toolCallId;
 		if (!id) continue;
 		for (const queryCtx of activeQueryContexts) {
 			if (queryCtx.piSessionId !== piSessionId) continue;
+			// Accounts never take delivery of each other's tool results: the parked
+			// query's stream reports that account's own limits and usage.
+			if (accountId !== undefined && queryCtx.accountId !== accountId) continue;
 			if (queryCtx.pendingToolCalls.has(id) || queryCtx.pendingResults.has(id) || queryCtx.turnToolCallIds.includes(id)) {
 				return queryCtx;
 			}
@@ -1469,6 +1557,7 @@ async function consumeQuery(
 	model: Model<any>,
 	wasAborted: () => boolean,
 	queryCtx: QueryContext,
+	account: AccountContext = accountFor(queryCtx.accountId),
 ): Promise<{ capturedSessionId?: string; failure?: Error }> {
 	const { traceQueryId } = queryCtx;
 	let capturedSessionId: string | undefined;
@@ -1542,7 +1631,7 @@ async function consumeQuery(
 				if (queryCtx.rateLimitRejection) {
 					resultError = describeRateLimitFailure(queryCtx.rateLimitRejection, resultError);
 					queryCtx.rateLimitRejection = null;
-				} else if (resultError.includes("out of extra usage") && !extraUsageByChoice(model, longContextSettings)) {
+				} else if (resultError.includes("out of extra usage") && !extraUsageByChoice(model, account.longContextSettings)) {
 					// Extra Usage off or empty, and no plan window was rejected first.
 					resultError += ` (${THIRD_PARTY_SUSPECT})`;
 				}
@@ -1567,7 +1656,7 @@ async function consumeQuery(
 			// CC sets isUsingOverage only when a rejected plan window is served from Extra
 			// Usage; overageInUse alone means the request was billed there anyway.
 			if (info?.overageInUse === true && info.status !== "rejected" && info.isUsingOverage !== true
-				&& !extraUsageByChoice(model, longContextSettings) && !queryCtx.warnedUnplannedOverage) {
+				&& !extraUsageByChoice(model, account.longContextSettings) && !queryCtx.warnedUnplannedOverage) {
 				queryCtx.warnedUnplannedOverage = true;
 				piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
 			}
@@ -1786,7 +1875,7 @@ function dropParkedQuery(c: QueryContext): void {
 
 /** Provider entry point. Pi calls this for each new prompt and each tool result.
  *  Two cases: tool result delivery (active query) or fresh query. */
-function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
+function streamClaudeAgentSdk(account: AccountContext, model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
 	// pi hands providers a transcript (prompt/tools folded into system messages) — fold it
 	// back out to the prompt/tools fields every syncSharedSession call below assumes (issue #106).
 	const traceCallId = traceId("call");
@@ -1803,7 +1892,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		return isolatedStreamFn(model, context, options, traceCallId);
 	}
 
-	if (options?.sessionId) noticeDroppedTurn(options.sessionId, context.messages);
+	if (options?.sessionId) noticeDroppedTurn(options.sessionId, context.messages, account.id);
 
 	const stream = createAssistantMessageEventStream();
 	// Report a failure before any query exists on the stream, as pi-ai's provider
@@ -1831,7 +1920,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 
 	let activeQuery = activeQueryContexts.size > 0;
 	const allResults = activeQueryContexts.size > 0 ? extractAllToolResults(context) : [];
-	let resultCtx = allResults.length > 0 ? contextForToolResults(allResults, options?.sessionId ?? null) : undefined;
+	let resultCtx = allResults.length > 0 ? contextForToolResults(allResults, options?.sessionId ?? null, account.id) : undefined;
 
 	// pi rewrote its history while this query sat parked at a tool boundary, so the
 	// query answers about a conversation that no longer exists. Discard it and let
@@ -1946,12 +2035,13 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const systemPromptText = context.systemPrompt;
 
 	queryCtx.piSessionId = options?.sessionId ?? null;
+	queryCtx.accountId = account.id;
 	queryCtx.resetTurnState(model);
 	claimCurrentPiStream(stream, "fresh-query", queryCtx, options);
 	activeQueryContexts.add(queryCtx);
 	let createdBeforeLaunch: { id: string; cwd: string } | undefined;
 	void (async () => {
-		await waitForSessionWriter(sessionStateFor(queryCtx.piSessionId)?.ccSessionId, options?.signal);
+		await waitForSessionWriter(sessionStateFor(account, queryCtx.piSessionId)?.ccSessionId, options?.signal);
 		if (queryCtx.discarded) return;
 
 		const traceQueryId = queryCtx.traceQueryId = traceId("query");
@@ -1959,14 +2049,14 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		const cwd = sessionCwdFor(options?.sessionId);
 		// cliModel is the actual id sent to Claude Code (may carry [1m]); model.id is the
 		// pi-registered id. Log cliModel so debug lines reflect what CC actually received.
-		const cliModel = claudeCodeModelId(model, longContextSettings);
+		const cliModel = claudeCodeModelId(model, account.longContextSettings);
 		// Which pi session this query serves — the attribution key for history
 		// rewrites (session_compact / session_tree) and for SessionState above.
 		const piSessionId = options?.sessionId ?? null;
 		// Read before the consume below: with no query parked (an overflow retried
 		// after compaction), the session's mark is the only sign of the rewrite.
 		const historyRewritten = rewrittenUnderQuery || (piSessionId !== null && historyRewrittenBySession.has(piSessionId));
-		const promptDigest = createHash("sha256").update(JSON.stringify([providerSettings.systemPromptPreset ?? null, systemPromptText ?? ""])).digest("hex");
+		const promptDigest = createHash("sha256").update(JSON.stringify([account.id, account.providerSettings.systemPromptPreset ?? null, systemPromptText ?? ""])).digest("hex");
 		const promptBlocks = extractUserPromptBlocks(context.messages);
 		let promptText = extractUserPrompt(context.messages) ?? "";
 		if (!promptText && !promptBlocks && (historyRewritten || unparkedToolResult)) {
@@ -1974,7 +2064,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			debug(`provider: ${historyRewritten ? "continuing the turn after a rewritten history" : "resuming the turn at a tool result with no parked query"}, ${context.messages.length} msgs`);
 		}
 
-		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
+		const claudeExecutable = account.providerSettings.pathToClaudeCodeExecutable;
 		const executable = claudeExecutable || bundledClaudeExecutable();
 		// After a user or tool-result record, opening on stdin makes CC insert a
 		// synthetic "No response requested." assistant reply. Write the prompt into
@@ -1982,13 +2072,13 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// alternate binary keeps the stdin path; it may not support this contract.
 		const prompt = promptBlocks ?? promptText;
 		const inlinePrompt = !claudeExecutable && prompt && canResumeInline(prompt) ? prompt : undefined;
-		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, inlinePrompt);
+		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, inlinePrompt, account);
 		if (syncResult.created) createdBeforeLaunch = { id: syncResult.targetSessionId, cwd };
 		// This query starts from the history pi has now: consume this session's
 		// armed rewrite — a sibling pi session's stays armed for its own queries.
 		if (piSessionId) historyRewrittenBySession.delete(piSessionId);
 		const { sessionId: resumeSessionId, inlinePromptUuid } = syncResult;
-		const recording = queryCtx.recording = new LiveRecording(syncResult.recorded, nonSystemMessages(context.messages));
+		const recording = queryCtx.recording = new LiveRecording(syncResult.recorded, nonSystemMessages(context.messages), account.id);
 
 		// Guard: empty prompt means the last context message isn't a user message.
 		// This should never happen with per-query state — dump diagnostics if it does.
@@ -1999,7 +2089,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				isReentrant,
 				activeQueryContexts: activeQueryContexts.size,
 				activeQueryExists: queryCtx.activeQuery !== null,
-				sharedSession: sessionStateFor(piSessionId),
+				sharedSession: sessionStateFor(account, piSessionId),
 				messageRoles: context.messages.map((m, i) => `[${i}]${m.role}`).join(" "),
 			});
 			// Recover: use a continuation prompt so the SDK doesn't send an empty text block
@@ -2033,7 +2123,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// + per-project) and .mcp.json. Since pi executes tools (not CC), those are pure
 		// token overhead. --strict-mcp-config tells the binary to use ONLY mcpServers passed
 		// programmatically and ignore filesystem MCP entries.
-		const strictMcpConfigEnabled = providerSettings.strictMcpConfig !== false;
+		const strictMcpConfigEnabled = account.providerSettings.strictMcpConfig !== false;
 
 		const effort = effortForReasoning(model, options?.reasoning);
 		const thinking = thinkingForReasoning(model, options?.reasoning);
@@ -2053,7 +2143,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// also autocompact would double-flush the prompt cache and races pi's
 		// threshold with CC's, including CC's anti-thrashing guard (issue #8).
 		// Manual /compact in CC still works (we never invoke it).
-		const baseEnv = ccChildEnv({
+		const baseEnv = childEnvFor(account, {
 			...options?.env,
 			CLAUDE_CODE_RESUME_INTERRUPTED_TURN: inlinePromptUuid ? "1" : "",
 			CLAUDE_CODE_RESUME_PROMPT: "",
@@ -2063,7 +2153,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		const childEnv = traceQueryStart(traceQueryId, {
 			kind: "provider", callId: traceCallId, piSessionId, reentrant: isReentrant, resume: resumeSessionId ?? null,
 			model: cliModel, effort: effort ?? null, servedToolNames: Object.fromEntries(customToolNameToSdk), mcpTools: mcpTools.map((t) => t.name),
-			signal: traceSignalId(options?.signal), digests: { systemPrompt: systemPromptText }, systemPromptPreset: providerSettings.systemPromptPreset ?? null,
+			signal: traceSignalId(options?.signal), account: account.id, digests: { systemPrompt: systemPromptText }, systemPromptPreset: account.providerSettings.systemPromptPreset ?? null,
 		}, inlinePromptUuid ? { ...baseEnv, CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" } : baseEnv);
 		const cliDebug = makeCliDebugOptions("provider");
 		const childProcess = new QueryProcess(cliDebug.stderr);
@@ -2087,14 +2177,14 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			// CC's git-workflow guidance from its Bash tool prompt, but the provider
 			// path runs CC with `tools: []`, so those definitions never ship.
 			settings: {
-				...claudeCodeSettings(providerSettings),
+				...claudeCodeSettings(account.providerSettings),
 				claudeMdExcludes: CLAUDE_MD_EXCLUDES,
 				includeGitInstructions: false,
 				// A user's output style is persona text written for standalone Claude Code; pi owns the persona here.
 				outputStyle: "default",
 			},
-			systemPrompt: providerSettings.systemPromptPreset
-				? { type: "preset", preset: providerSettings.systemPromptPreset, append: systemPromptText ?? undefined }
+			systemPrompt: account.providerSettings.systemPromptPreset
+				? { type: "preset", preset: account.providerSettings.systemPromptPreset, append: systemPromptText ?? undefined }
 				: systemPromptText ?? undefined,
 			model: cliModel,
 			strictMcpConfig: strictMcpConfigEnabled,
@@ -2146,10 +2236,10 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			stopWriting();
 			// Costs the next turn a prefix-write; diag/audit-cache.mjs fails on it.
 			if (!dirty && (recording.hasGaps || (syncResult.created && !recording.hasProgress))) debug(`recording: clean end left messages unrecorded ${sessionTag(piSessionId)}`);
-			if (piSessionId == null || sessionStateFor(piSessionId) !== expectedState || (syncResult.created && !recording.hasProgress)) return;
+			if (piSessionId == null || sessionStateFor(account, piSessionId) !== expectedState || (syncResult.created && !recording.hasProgress)) return;
 			const state: SessionState = { ...copyRecording(recording.recorded), ccSessionId: syncResult.targetSessionId, cwd, model: cliModel, promptDigest,
 				dirtyTail: dirty || queryCtx.historyStale || recording.hasGaps };
-			setSessionStateFor(piSessionId, state);
+			setSessionStateFor(account, piSessionId, state);
 			expectedState = unsaved = state;
 			traceEvent("session-recorded", { queryId: traceQueryId, piSessionId, ...state });
 		};
@@ -2162,7 +2252,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			await childProcess.exited;
 			const state = unsaved;
 			unsaved = null;
-			if (state && sharedSessions.get(piSessionId!) === state) saveSessionState(piSessionId!, state);
+			if (state && sharedSessions.get(accountStateKey(account, piSessionId!)) === state) saveSessionState(accountStateKey(account, piSessionId!), state);
 		};
 		queryCtx.commitRecording = commitRecording;
 		queryCtx.activeQuery = sdkQuery;
@@ -2237,7 +2327,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		};
 
 		// Background consumer — its recording and CAS token belong to this query.
-		void consumeQuery(sdkQuery, customToolNameToPi, model, () => wasAborted, queryCtx)
+		void consumeQuery(sdkQuery, customToolNameToPi, model, () => wasAborted, queryCtx, account)
 			.then(async ({ capturedSessionId, failure }) => {
 				if (queryCtx.discarded) return;
 				if (capturedSessionId && capturedSessionId !== syncResult.targetSessionId) {
@@ -2276,13 +2366,13 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				stopWriting();
 				try { await persistRecording(); }
 				finally {
-					if (syncResult.created && !recording.hasProgress) deleteSession(syncResult.targetSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
+					if (syncResult.created && !recording.hasProgress) deleteSession(syncResult.targetSessionId, cwd, accountClaudeDir(account));
 					releaseWriter();
 				}
 			});
 
 	})().catch((error) => {
-		if (createdBeforeLaunch) deleteSession(createdBeforeLaunch.id, createdBeforeLaunch.cwd, process.env.CLAUDE_CONFIG_DIR);
+		if (createdBeforeLaunch) deleteSession(createdBeforeLaunch.id, createdBeforeLaunch.cwd, accountClaudeDir(account));
 		queryCtx.promptStream?.fail(error instanceof Error ? error : new Error(errorMessage(error)));
 		queryCtx.promptStream = null;
 		if (queryCtx.discarded) return;
@@ -2300,22 +2390,14 @@ export default function (pi: ExtensionAPI) {
 	const config = loadConfig();
 	debug(`bridge: version=${BRIDGE_VERSION} sdk=${packageVersion("@anthropic-ai/claude-agent-sdk")} pi=${PI_VERSION}`);
 	debug("loadConfig:", JSON.stringify(config));
-	providerSettings = config.provider ?? {};
-	// Opus 4.6 and Sonnet 4.6 need these settings to know if they're eligible for 1M context
-	// Validate at the boundary: a non-array here would throw inside every
-	// claudeCodeModelId call and brick the extension at activation.
-	const forceTwoHundredK = Array.isArray(providerSettings.forceTwoHundredK)
-		? providerSettings.forceTwoHundredK.filter((id): id is string => typeof id === "string")
-		: undefined;
-	longContextSettings = {
-		plan: providerSettings.plan ?? "pro",
-		longContextExtraUsage: providerSettings.longContextExtraUsage ?? false,
-		forceTwoHundredK,
-	};
-	const registeredModels = applyLongContext(MODELS, longContextSettings);
-	if (registeredModels.length === 0) {
+	// One context per provider id: the default account keeps provider.* unchanged,
+	// each declared account brings its own CLAUDE_CONFIG_DIR and, optionally, its own
+	// provider.* overrides (plan, executable, preset).
+	installAccounts(config);
+	if (!CATALOG.length) {
 		console.error("claude-bridge: no models available from pi-ai's anthropic catalog — update @earendil-works/pi-ai (requires >=1.5.1)");
 	}
+	debug(`provider: ${accountList.length} account${accountList.length === 1 ? "" : "s"} — ${accountList.map((account) => `${account.id}(${accountClaudeDir(account) ?? "ambient"})`).join(", ")}`);
 
 	// Pi session lifecycle events: drop the stream registration
 	const clearSession = (event: string) => {
@@ -2393,7 +2475,7 @@ export default function (pi: ExtensionAPI) {
 	// pi's history keeps the arguments CC sent and a rebuild matches CC's records (#203).
 	// A `background: true` call (added by an extension) doesn't block the turn, so it gets no default.
 	pi.on("tool_call", (event, ctx) => {
-		if (isToolCallEventType("bash", event) && event.input.timeout == null && ctx.model?.provider === PROVIDER_ID
+		if (isToolCallEventType("bash", event) && event.input.timeout == null && ctx.model?.provider != null && accounts.has(ctx.model.provider)
 			&& (event.input as { background?: unknown }).background !== true) {
 			event.input.timeout = 120;
 		}
@@ -2426,28 +2508,39 @@ export default function (pi: ExtensionAPI) {
 	// again.
 
 	const g = globalThis as Record<symbol, any>;
-	const providerConfig = {
-		baseUrl: "claude-bridge",
-		apiKey: "not-used",
-		api: "claude-bridge",
-		models: registeredModels,
-		streamSimple: streamClaudeAgentSdk,
+	// One provider per account: the default keeps its id (and its settings), each
+	// declared account registers the id from its own accounts[] entry.
+	const providerConfigs = accountList.map((account) => ({
+		id: account.id,
+		config: {
+			baseUrl: "claude-bridge",
+			apiKey: "not-used",
+			api: "claude-bridge",
+			models: account.models,
+			// Resolve the account at call time: a /reload or a second activation
+			// rebuilds every account context, and the registered provider keeps
+			// serving with the newest settings (the single-account path's behavior).
+			streamSimple: (model: Model<any>, context: Context, options?: SimpleStreamOptions) => streamClaudeAgentSdk(accountFor(account.id), model, context, options),
+		},
+	}));
+	const registerAll = (ctx: { modelRegistry: { getProvider(name: string): unknown } } | null) => {
+		for (const provider of providerConfigs) {
+			if (ctx && ctx.modelRegistry.getProvider(provider.id)) {
+				debug(`provider: registry already has ${provider.id}, skipping registration (module=${moduleInstanceId})`);
+				continue;
+			}
+			debug(`provider: registering ${provider.id} (module=${moduleInstanceId})`);
+			pi.registerProvider(provider.id, provider.config);
+		}
 	};
 	if (!g[ACTIVE_STREAM_SIMPLE_KEY]) {
-		// First instance: store our streamSimple and register.
+		// First instance: store our streamSimple and register every account.
 		g[ACTIVE_STREAM_SIMPLE_KEY] = streamClaudeAgentSdk;
-		pi.registerProvider(PROVIDER_ID, providerConfig);
+		registerAll(null);
 	} else {
-		// Later instance: register only if this session's registry lacks the provider.
+		// Later instance: register only the providers this session's registry lacks.
 		debug(`provider: deferring registration decision to session_start (module=${moduleInstanceId})`);
-		pi.on("session_start", (_event, ctx) => {
-			if (ctx.modelRegistry.getProvider(PROVIDER_ID)) {
-				debug(`provider: registry already has ${PROVIDER_ID}, skipping registration (module=${moduleInstanceId})`);
-				return;
-			}
-			debug(`provider: registry lacks ${PROVIDER_ID}, registering (module=${moduleInstanceId})`);
-			pi.registerProvider(PROVIDER_ID, providerConfig);
-		});
+		pi.on("session_start", (_event, ctx) => registerAll(ctx));
 	}
 
 	// Extensions that call pi-ai's complete()/stream() directly resolve the api id in

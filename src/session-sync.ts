@@ -2,7 +2,7 @@
 // an intentional import omission, never an unacknowledged live message.
 import type { Message as PiMessage } from "@earendil-works/pi-ai";
 import { repairWithOrigin, type Session, type ContentBlock, type ToolResultBlock, type UserContentBlock } from "cc-session-io";
-import { convertPiMessages } from "./convert.js";
+import { convertPiMessages, PROVIDER_ID } from "./convert.js";
 import { digestMessage, digestMessages } from "./message-digests.js";
 import { placeCarriedAttachments, type CarriedAttachment } from "./attachments.js";
 
@@ -62,8 +62,8 @@ function updatePendingTools(pending: Set<string>, message: PiMessage): void {
 
 /** Emit the repaired messages ourselves: importMessages hides the write mapping
  * and can emit two records for a mixed user message. Track the actual writes. */
-export function importHistory(session: Session, messages: PiMessage[], names?: Map<string, string>, carried: readonly CarriedAttachment[] = [], results?: ReadonlyMap<string, ToolResultBlock>): Recording {
-	const converted = convertPiMessages(messages, names, results);
+export function importHistory(session: Session, messages: PiMessage[], names?: Map<string, string>, carried: readonly CarriedAttachment[] = [], results?: ReadonlyMap<string, ToolResultBlock>, bridgeProvider?: string): Recording {
+	const converted = convertPiMessages(messages, names, results, bridgeProvider);
 	const repaired = repairWithOrigin(converted.anthropicMessages);
 	const placed = placeCarriedAttachments(carried, repaired.messages);
 	const writes: { uuid: string; sources: number[]; pending: number }[] = [];
@@ -97,7 +97,7 @@ export function importHistory(session: Session, messages: PiMessage[], names?: M
 		for (const attachment of placed.filter((a) => a.afterIndex === i)) emit(session.addAttachment(attachment.attachment), sources);
 		previousSources = sources;
 	}
-	const recorded: Recording = { digests: digestMessages(messages), uuids: [], cuttable: [] };
+	const recorded: Recording = { digests: digestMessages(messages, bridgeProvider), uuids: [], cuttable: [] };
 	let boundary = -1;
 	// Repair closes CC's batches with synthetic results, but only a real pi
 	// result closes the logical prefix: a later suffix must retain its call.
@@ -142,7 +142,10 @@ export class LiveRecording {
 	private outstanding = new Set<string>();
 	private nextIndex: number;
 	private previousUuid: string | undefined;
-	constructor(recorded?: Recording, messages: PiMessage[] = []) {
+	/** The account whose thinking signatures this conversation replays. */
+	private readonly bridgeProvider: string;
+	constructor(recorded?: Recording, messages: PiMessage[] = [], bridgeProvider: string = PROVIDER_ID) {
+		this.bridgeProvider = bridgeProvider;
 		this.recorded = copyRecording(recorded);
 		this.nextIndex = this.recorded.digests.length;
 		for (const message of messages.slice(0, this.nextIndex)) updatePendingTools(this.outstanding, message);
@@ -156,7 +159,7 @@ export class LiveRecording {
 		if (this.duplicated) return "duplicate";
 		for (let i = 0; i < this.nextIndex; i++) {
 			const digest = this.recorded.digests[i] ?? this.slots.get(i)?.digest;
-			if (digest === undefined || i >= messages.length || digestMessage(messages[i]) !== digest) return i;
+			if (digest === undefined || i >= messages.length || digestMessage(messages[i], this.bridgeProvider) !== digest) return i;
 		}
 		return undefined;
 	}
@@ -169,7 +172,7 @@ export class LiveRecording {
 		for (let i = start; i < messages.length; i++) {
 			if (messages[i].role !== "user") continue;
 			first = Math.min(first, i);
-			const digest = digestMessage(messages[i]);
+			const digest = digestMessage(messages[i], this.bridgeProvider);
 			const existing = this.slots.get(i);
 			if (i < this.recorded.digests.length || (existing && (existing.digest !== digest || existing.uuid))) overlaps = true;
 			else if (existing) bound.push({ index: i, slot: existing });
@@ -216,7 +219,7 @@ export class LiveRecording {
 		for (let i = this.recorded.digests.length; i < messages.length; i++) {
 			const message = messages[i];
 			if (message.role !== "toolResult" || this.slots.has(i)) continue;
-			this.slots.set(i, { digest: digestMessage(message), uuid: this.resultUuids.get(message.toolCallId), toolCalls: [], resultId: message.toolCallId });
+			this.slots.set(i, { digest: digestMessage(message, this.bridgeProvider), uuid: this.resultUuids.get(message.toolCallId), toolCalls: [], resultId: message.toolCallId });
 		}
 		this.nextIndex = Math.max(this.nextIndex, messages.length);
 		this.flush();

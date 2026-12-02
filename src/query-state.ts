@@ -101,6 +101,10 @@ export class QueryContext {
 	 *  supply an id.
 	 */
 	piSessionId: string | null = null;
+	/** Provider id (account) that owns this query. A tool result or a fresh call
+	 *  under another account's provider never routes into it: each account reports
+	 *  its own limits and usage, and its session mirror is its own. */
+	accountId: string | null = null;
 	/** The SDK query's id in the cache trace (src/cache-trace.ts); undefined when
 	 *  tracing is off. Routes a continuation's records to the query it feeds. */
 	traceQueryId: string | undefined;
