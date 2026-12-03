@@ -32,7 +32,26 @@ export interface Config {
 		// off, making pi's prompt the whole system prompt. Any other value is a startup
 		// error. Loaded config holds "claude_code" when on and omits the key when off.
 		systemPromptPreset?: "claude_code" | false | null;
+		// CLAUDE_CONFIG_DIR for the default account, which selects its Claude Code
+		// login and session store. Unset keeps the ambient one (the CLI's ~/.claude).
+		claudeConfigDir?: string;
 	};
+	/** Extra Claude accounts, each served as its own pi provider id. The default
+	 *  provider (PROVIDER_ID, settings under provider.*) is always present and needs
+	 *  no entry here. */
+	accounts?: AccountConfig[];
+}
+
+export interface AccountConfig {
+	/** pi provider id, e.g. "claude-bridge-work". Required. */
+	id?: string;
+	/** Name shown in the model picker and the logs. Defaults to the id. */
+	label?: string;
+	/** CLAUDE_CONFIG_DIR for this account, e.g. "~/.claude-work". This is what
+	 *  selects the login; unset runs as the ambient one. */
+	claudeConfigDir?: string;
+	/** Per-account override of provider.*, merged over the shared settings. */
+	provider?: Config["provider"];
 }
 
 function tryParseJson(path: string): Partial<Config> {
@@ -63,5 +82,11 @@ export function loadConfig(): Config {
 	const provider = { ...global.provider };
 	if (preset === undefined || preset === "claude_code") provider.systemPromptPreset = "claude_code";
 	else delete provider.systemPromptPreset;
-	return { askClaude: global.askClaude, provider };
+	return {
+		askClaude: global.askClaude,
+		provider,
+		// Omitted rather than undefined: the loaded config is compared by value and
+		// logged, and an account list is only present when one was declared.
+		...(global.accounts === undefined ? {} : { accounts: global.accounts }),
+	};
 }

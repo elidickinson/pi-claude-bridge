@@ -72,6 +72,46 @@ Create `~/.pi/agent/claude-bridge.json`
 - `plan` - set to `"max"` on a Max (or Team Premium/Enterprise) plan to run Opus 4.6 with 1M context (default `"pro"`).
 - `longContextExtraUsage` - set to `true` to run Opus 4.6 (on Pro) and Sonnet 4.6 with 1M context, billed through Extra Usage.
 
+### Multiple Claude accounts
+
+One bridge process can serve several Claude Code logins side by side — a personal
+subscription and a work one, say. Each account gets its own pi provider id, its own
+`CLAUDE_CONFIG_DIR` (which is what selects the login), its own session files, model
+list, plan settings and rate-limit reporting.
+
+```json
+{
+  "provider": {
+    "claudeConfigDir": "~/.claude-personal"
+  },
+  "accounts": [
+    { "id": "claude-bridge-work", "label": "Work", "claudeConfigDir": "~/.claude-work" }
+  ]
+}
+```
+
+The default `claude-bridge/*` provider keeps using `provider.*` unchanged, so
+leaving `accounts` out changes nothing. A declared account registers
+`<id>/<model>` — here `claude-bridge-work/claude-opus-4-6` — selectable in `/model`
+and as an explicit subagent model override.
+
+- `id` (required) - the pi provider id, e.g. `claude-bridge-work`. Declaring the
+  default id (`claude-bridge`) or the same id twice is skipped with a warning.
+- `label` - name for the model picker and the debug log. Defaults to the id.
+- `claudeConfigDir` - that account's Claude Code config dir, where its login and
+  session JSONL files live (`~` expands to your home). Log each one in once with
+  `CLAUDE_CONFIG_DIR=~/.claude-work claude auth login`. An entry without one runs as
+  the ambient login, so declare it only if you mean to share it.
+- `provider` - per-account override of any `provider.*` option above (`plan`,
+  `pathToClaudeCodeExecutable`, `systemPromptPreset`, ...). The config dir is never
+  inherited from the default account: it is what picks the login.
+
+Account selection is deterministic: a turn runs on the account whose provider pi
+selected, with no fallback to another account. Sessions are isolated per account —
+switching providers in one pi session keeps each account's Claude Code conversation
+separate instead of resuming one under the other's login — and thinking signatures
+are replayed only to the account that minted them.
+
 ### Model overrides
 
 pi's `modelOverrides` in `~/.pi/agent/models.json` do not work correctly with pi-claude-bridge; they only apply to pi-side settings like compaction threshold. Overriding `contextWindow` or other fields requires editing `src/models.ts` directly. To pin a model to 200K, use `provider.forceTwoHundredK` instead.

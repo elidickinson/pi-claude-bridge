@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Add: serve several Claude Code accounts, one provider each (#57)** — `claude-bridge.json` takes an `accounts` list; each entry registers its own `claude-bridge-<id>/*` provider with its own `CLAUDE_CONFIG_DIR`, session files, plan settings and rate limits. `provider.claudeConfigDir` pins the default account. Configs without `accounts` behave exactly as before.
+
 ## 0.13.2 — 2026-11-30
 
 - **Fix: no multi-second delay before each query on Linux (#287)** — To work around an issue in the upstream Agent SDK, the bridge now finds Claude Code's bundled binary itself and memoizes it. Thanks @MiguezPablo.

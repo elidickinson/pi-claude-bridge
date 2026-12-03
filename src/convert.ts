@@ -96,6 +96,10 @@ export function convertPiMessages(
 	messages: PiMessage[],
 	customToolNameToSdk: ReadonlyMap<string, string> = new Map(),
 	recorded: ReadonlyMap<string, ToolResultBlock> = new Map(),
+	/** The provider id whose thinking signatures are Claude Code's own for this
+	 *  conversation. A signature minted under any other account's login is not ours
+	 *  to hand back, and Anthropic rejects ones it can't verify. */
+	bridgeProvider: string = PROVIDER_ID,
 ): { anthropicMessages: SessionMessage[]; sanitizedIds: Map<string, string>; origins: number[][] } {
 	const anthropicMessages: SessionMessage[] = [];
 	const sources = new Map<SessionMessage, number[]>();
@@ -137,7 +141,7 @@ export function convertPiMessages(
 					// by any other provider — including pi's own Anthropic provider — is
 					// not ours to hand back, and Anthropic rejects ones it can't verify.
 					const sig = block.thinkingSignature;
-					if (msg.provider === PROVIDER_ID && sig) {
+					if (msg.provider === bridgeProvider && sig) {
 						blocks.push({ type: "thinking", thinking: block.thinking ?? "", signature: sig });
 					}
 				} else if (block.type === "toolCall") {
