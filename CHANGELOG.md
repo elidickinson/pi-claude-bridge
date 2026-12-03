@@ -1,5 +1,10 @@
 # Changelog
 
+## UNRELEASED
+
+- **Fix: stop inline interrupted-turn resume from dropping tools and system prompt** — Always deliver prompts over stdin after the SDK `initialize` handshake instead of using `CLAUDE_CODE_RESUME_INTERRUPTED_TURN`, which raced `initialize` on turns after an aborted user prompt or tool result and could leave Claude Code with empty tools (`tools: []`) and no pi system prompt.
+- **Fix: do not fork at thinking-only assistant replies** — Mark assistant replies without visible text or tool calls as non-cuttable so restarts and rewrites do not pass their UUID to `resumeSessionAt`, which Claude Code rejects after dropping trailing invisible replies on load.
+
 ## 0.13.2 — 2026-11-30
 
 - **Fix: no multi-second delay before each query on Linux (#287)** — To work around an issue in the upstream Agent SDK, the bridge now finds Claude Code's bundled binary itself and memoizes it. Thanks @MiguezPablo.

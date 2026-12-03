@@ -277,14 +277,6 @@ function extractUserPrompt(messages: Context["messages"]): string | null {
 
 type PromptBlock = Extract<ContentBlockParam, { type: "text" }> | { type: "image"; source: Base64ImageSource };
 
-/** Claude Code can read these as transcript records rather than an unanswered prompt. */
-function canResumeInline(prompt: string | PromptBlock[]): boolean {
-	const text = typeof prompt === "string" ? prompt : [...prompt].reverse().find((block) => block.type === "text")?.text ?? "";
-	return !text.trimStart().startsWith("/")
-		&& !/^\[Request interrupted by user(?: for tool use)?\]$/.test(text)
-		&& !/^<(?:bash-(?:input|stdout|stderr)|command-(?:name|message)|local-command-(?:stdout|stderr|caveat))>/.test(text);
-}
-
 /** Extract the current user turn, preserving images. Returns null if no images. */
 function extractUserPromptBlocks(messages: Context["messages"]): PromptBlock[] | null {
 	const turn = messages.slice(turnStart(messages)) as UserMessage[];
@@ -514,9 +506,6 @@ interface SyncResult {
 	targetSessionId: string;
 	created: boolean;
 	forkAt?: string;
-	/** UUID of the trailing user prompt written into the session file for Claude
-	 *  Code's interrupted-prompt resume, when priors ended at a user/tool_result record. */
-	inlinePromptUuid?: string;
 	recorded: Recording;
 	/** Identity token, retained until progress/completion commits this query. */
 	state: SessionState | null;
@@ -609,7 +598,6 @@ function syncSharedSession(
 	piSessionId: string | null,
 	traceCallId: string | undefined,
 	promptDigest: string,
-	inlinePrompt?: string | PromptBlock[],
 ): SyncResult {
 	let state = sessionStateFor(piSessionId);
 	const before = state;
@@ -631,16 +619,10 @@ function syncSharedSession(
 	const cwdChanged = Boolean(state && safeRealpath(state.cwd) !== safeRealpath(cwd));
 	const promptChanged = Boolean(state && state.promptDigest !== promptDigest);
 	if (promptChanged) debug(`sync: system prompt changed; importing pi history ${sessionTag(piSessionId)}`);
-	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
+	const row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
 		: cwdChanged ? 5
 		: compared.equal && !state.dirtyTail ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
-	const lastPrior = inlinePrompt === undefined ? undefined : [...priors].reverse().find((m) => m.role !== "assistant" || m.content.length > 0);
-	const mayInline = lastPrior !== undefined && lastPrior.role !== "assistant";
-	// An inline prompt needs a fresh file: reuse may include a later CC reply,
-	// and a fork's resumeSessionAt suppresses interrupted-prompt resume (#274).
-	const writeInlinePrefix = mayInline && (row === 4 || row === 6);
-	if (writeInlinePrefix) row = compared.cutCount ? 7 : 5;
-	const reason = writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
+	const reason = piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
 		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
 		: row === 4 ? "equal-digests" : state.dirtyTail && compared.equal ? "dirty-tail" : "history-difference";
 	const decision = (path: string, after: string) => {
@@ -660,8 +642,7 @@ function syncSharedSession(
 	const session = createSession({ projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR, model: modelId });
 	const targetSessionId = session.sessionId;
 	let recorded: Recording;
-	let prefix: ReturnType<typeof readTranscript> = [];
-	let parentUuid: string | undefined;
+	let records = 0;
 	if (row === 6 || row === 7) {
 		const transcript = readTranscript(state!);
 		const cut = resolveRecordingCut(transcript, state!, compared.cutCount);
@@ -674,28 +655,20 @@ function syncSharedSession(
 		const replaced = transcript.slice(cut.index + 1);
 		const suffix = importHistory(session, rest, customToolNameToSdk, collectCarriedAttachments(replaced), recordedToolResults(replaced, state!.digests, rest));
 		recorded = { digests: [...recorded.digests, ...suffix.digests], uuids: [...recorded.uuids, ...suffix.uuids], cuttable: [...recorded.cuttable, ...suffix.cuttable] };
-		prefix = transcript.slice(0, cut.index + 1);
-		parentUuid = cut.uuid;
+		records = savePrefixSession(session, transcript.slice(0, cut.index + 1), cut.uuid);
 	} else {
 		// Nothing is kept, but the old transcript's @file expansions and tool results
 		// still belong to messages pi kept unchanged.
 		const transcript = state ? readTranscript(state) : [];
 		recorded = importHistory(session, priors, customToolNameToSdk, collectCarriedAttachments(transcript), recordedToolResults(transcript, state?.digests ?? [], priors));
+		session.save();
+		records = session.records.length;
 	}
-	// History repair can move results ahead of a steer or drop an unmatched
-	// result. Decide from the records CC will read, not the last pi message.
-	let inlinePromptUuid: string | undefined;
-	if (mayInline) {
-		const tail = [...prefix, ...session.records].reverse().find((r) => r.type === "user" || r.type === "assistant");
-		if (tail?.type === "user") inlinePromptUuid = session.addUserMessage(inlinePrompt);
-	}
-	if (!parentUuid) session.save();
-	const records = parentUuid ? savePrefixSession(session, prefix, parentUuid) : session.records.length;
 	if (records) verifyWrittenSession(session.jsonlPath, targetSessionId, records, cwd);
 	decision(row === 7 ? "prefix-write" : records ? "rebuild" : "clean-start", targetSessionId);
 	traceEvent("rebuild-written", { callId: traceCallId, piSessionId: piSessionId ?? null, ccSessionAfter: targetSessionId, records });
 	debugSessionPaths(targetSessionId.slice(0, 8), cwd, session.jsonlPath);
-	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, ...(inlinePromptUuid ? { inlinePromptUuid } : {}), recorded, state };
+	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, recorded, state };
 }
 
 // The SDK's query(), or a test double (see setQuery).
@@ -1077,8 +1050,11 @@ function recordAssistantEmission(c: QueryContext): void {
 	if (!step.emitted) {
 		const digest = digestMessage(output);
 		const toolCalls = output.content.filter((b) => b.type === "toolCall").map((b) => b.id);
+		// CC drops trailing thinking-only (invisible) assistant replies on load
+		// before resolving resumeSessionAt; never mark them cuttable.
+		const hasVisibleOutput = output.content.some((b) => (b.type === "text" && b.text.trim().length > 0) || b.type === "toolCall");
 		const ids = c.turnAssistantIds.length ? [...c.turnAssistantIds] : [id];
-		step.emitted = { digest, index: c.recording.assistant(digest, toolCalls, undefined, output.content.length > 0), template: { ...output, content: [] }, ids };
+		step.emitted = { digest, index: c.recording.assistant(digest, toolCalls, undefined, output.content.length > 0, !hasVisibleOutput), template: { ...output, content: [] }, ids };
 		for (const apiId of ids) {
 			const part = c.assistantSteps.get(apiId);
 			if (part) part.emitted = step.emitted;
@@ -1974,20 +1950,18 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			debug(`provider: ${historyRewritten ? "continuing the turn after a rewritten history" : "resuming the turn at a tool result with no parked query"}, ${context.messages.length} msgs`);
 		}
 
-		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
-		const executable = claudeExecutable || bundledClaudeExecutable();
-		// After a user or tool-result record, opening on stdin makes CC insert a
-		// synthetic "No response requested." assistant reply. Write the prompt into
-		// the transcript instead and let the bundled CC resume it (#274). An
-		// alternate binary keeps the stdin path; it may not support this contract.
-		const prompt = promptBlocks ?? promptText;
-		const inlinePrompt = !claudeExecutable && prompt && canResumeInline(prompt) ? prompt : undefined;
-		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, inlinePrompt);
+		const executable = providerSettings.pathToClaudeCodeExecutable || bundledClaudeExecutable();
+		// Always deliver the prompt on stdin rather than via CC's
+		// CLAUDE_CODE_RESUME_INTERRUPTED_TURN inline resume: CC dispatches an
+		// interrupted-turn resume before reading the SDK's `initialize` control
+		// request on stdin, which drops systemPrompt and races SDK MCP tool
+		// registration (leaving the turn with `tools: []`).
+		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest);
 		if (syncResult.created) createdBeforeLaunch = { id: syncResult.targetSessionId, cwd };
 		// This query starts from the history pi has now: consume this session's
 		// armed rewrite — a sibling pi session's stays armed for its own queries.
 		if (piSessionId) historyRewrittenBySession.delete(piSessionId);
-		const { sessionId: resumeSessionId, inlinePromptUuid } = syncResult;
+		const { sessionId: resumeSessionId } = syncResult;
 		const recording = queryCtx.recording = new LiveRecording(syncResult.recorded, nonSystemMessages(context.messages));
 
 		// Guard: empty prompt means the last context message isn't a user message.
@@ -2012,8 +1986,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// first result — consumeQuery ends the stream explicitly instead, or the
 		// query would never terminate.
 		const promptStream = makePromptStream();
-		const stdinPromptUuid = randomUUID();
-		const promptUuid = inlinePromptUuid ?? stdinPromptUuid;
+		const promptUuid = randomUUID();
 		// A durable tool-result continuation has no user slot. Its synthetic
 		// instruction belongs to the following assistant's boundary, not the
 		// imported prior result: cuts before that assistant stop before the prompt.
@@ -2022,10 +1995,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// a stdin write does not prove CC persisted its record.
 		recording.users(context.messages, turnStart(context.messages), promptUuid, false, false);
 		queryCtx.turnOpener = promptUuid;
-		if (!inlinePromptUuid) {
-			void promptStream.push({ ...userMessage(promptBlocks ?? [{ type: "text", text: promptText }]), uuid: stdinPromptUuid })
-				.catch((error) => debug(`provider: initial prompt push rejected:`, error));
-		}
+		void promptStream.push({ ...userMessage(promptBlocks ?? [{ type: "text", text: promptText }]), uuid: promptUuid })
+			.catch((error) => debug(`provider: initial prompt push rejected:`, error));
 		queryCtx.promptStream = promptStream;
 		const mcpServers = buildMcpServers(mcpTools, queryCtx);
 
@@ -2053,18 +2024,11 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// also autocompact would double-flush the prompt cache and races pi's
 		// threshold with CC's, including CC's anti-thrashing guard (issue #8).
 		// Manual /compact in CC still works (we never invoke it).
-		const baseEnv = ccChildEnv({
-			...options?.env,
-			CLAUDE_CODE_RESUME_INTERRUPTED_TURN: inlinePromptUuid ? "1" : "",
-			CLAUDE_CODE_RESUME_PROMPT: "",
-		});
-		// CC_CHILD_ENV ages every interrupted turn out (MAX_AGE_MS=1, #145); lift it
-		// only for queries we explicitly want Claude Code to resume (#274).
 		const childEnv = traceQueryStart(traceQueryId, {
 			kind: "provider", callId: traceCallId, piSessionId, reentrant: isReentrant, resume: resumeSessionId ?? null,
 			model: cliModel, effort: effort ?? null, servedToolNames: Object.fromEntries(customToolNameToSdk), mcpTools: mcpTools.map((t) => t.name),
 			signal: traceSignalId(options?.signal), digests: { systemPrompt: systemPromptText }, systemPromptPreset: providerSettings.systemPromptPreset ?? null,
-		}, inlinePromptUuid ? { ...baseEnv, CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" } : baseEnv);
+		}, ccChildEnv(options?.env));
 		const cliDebug = makeCliDebugOptions("provider");
 		const childProcess = new QueryProcess(cliDebug.stderr);
 		const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {

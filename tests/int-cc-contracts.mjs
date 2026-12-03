@@ -1127,32 +1127,37 @@ test("CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS=1 stops CC resuming a turn 
 	}
 });
 
-test("resuming an inline prompt after a tool result preserves images without a synthetic reply (#274)", { timeout: 10_000 }, async () => {
-	const filler = "No response requested.";
-	const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-	const cwd = mkdtempSync(join(tmpdir(), "cc-resume-274-contract-"));
-	const content = [{ type: "text", text: "INLINE-PROMPT-274" }, { type: "image", source: { type: "base64", media_type: "image/png", data: tinyPng } }];
+test("inline interrupted-turn resume races initialize (dropping systemPrompt and SDK MCP tools), while stdin waits for initialize", { timeout: 30_000 }, async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "cc-inline-race-contract-"));
+	const marker = "BRIDGE_SYSTEM_PROMPT_MARKER";
 	async function run(inline) {
 		const requests = [];
 		const api = await stubApi(requests);
 		const session = createSession({ projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR, model: MODEL });
+		const calls = [];
 		let q, finish;
 		try {
 			session.addUserMessage("Read marker.");
-			session.addAssistantMessage([{ type: "tool_use", id: "toolu_274", name: "mcp__custom-tools__read", input: {} }]);
-			session.addToolResultBlocks([{ type: "tool_result", tool_use_id: "toolu_274", content: "MARKER_OK" }]);
-			const uuid = inline ? session.addUserMessage(content) : randomUUID();
+			session.addAssistantMessage([{ type: "tool_use", id: "toolu_race", name: "mcp__custom-tools__probe", input: {} }]);
+			session.addToolResultBlocks([{ type: "tool_result", tool_use_id: "toolu_race", content: "MARKER_OK" }]);
+			const uuid = inline ? session.addUserMessage("follow up") : randomUUID();
 			session.save();
 
 			const done = new Promise((resolve) => { finish = resolve; });
 			async function* input() {
-				if (!inline) yield { type: "user", message: { role: "user", content }, parent_tool_use_id: null, uuid };
+				if (!inline) yield { type: "user", message: { role: "user", content: "follow up" }, parent_tool_use_id: null, uuid };
 				await done;
 			}
+			// Mirror the bridge's custom spawn wrapper, which causes the SDK to omit --await-initialize.
+			const spawnPassthrough = ({ command, args, cwd: childCwd, env, signal }) =>
+				spawn(command, args, { cwd: childCwd, env, signal, stdio: ["pipe", "pipe", "pipe"] });
 			q = query({
 				prompt: input(),
 				options: providerOptions({
 					cwd, resume: session.sessionId, maxTurns: 1,
+					systemPrompt: { type: "preset", preset: "claude_code", append: marker },
+					mcpServers: toolServer([noArgTool("probe")], calls),
+					spawnClaudeCodeProcess: spawnPassthrough,
 					extraArgs: { "strict-mcp-config": null, "replay-user-messages": null },
 					env: {
 						...process.env,
@@ -1165,13 +1170,14 @@ test("resuming an inline prompt after a tool result preserves images without a s
 					},
 				}),
 			});
-			let replayed = false;
 			for await (const msg of q) {
-				if (msg.type === "user" && msg.isReplay && msg.uuid === uuid) replayed = true;
 				if (msg.type === "result") finish();
 			}
 			assert.equal(requests.length, 1);
-			return { replayed, messages: JSON.stringify(requests[0].messages), disk: readFileSync(session.jsonlPath, "utf8") };
+			return {
+				hasSystemPrompt: JSON.stringify(requests[0].system ?? "").includes(marker),
+				hasProbeTool: (requests[0].tools ?? []).some((t) => t.name === "mcp__custom-tools__probe"),
+			};
 		} finally {
 			finish?.();
 			q?.close();
@@ -1180,16 +1186,54 @@ test("resuming an inline prompt after a tool result preserves images without a s
 		}
 	}
 	try {
-		const control = await run(false);
-		assert.ok(control.messages.includes(filler), "the stdin prompt did not trigger the filler");
-		const inline = await run(true);
-		assert.ok(!inline.messages.includes(filler) && !inline.disk.includes(filler), "Claude Code inserted a synthetic reply");
-		assert.ok(inline.messages.includes("MARKER_OK") && inline.messages.includes("INLINE-PROMPT-274") && inline.messages.includes(tinyPng));
-		assert.ok(inline.replayed, "Claude Code did not replay the written prompt UUID");
-		const users = inline.disk.trim().split("\n").map(JSON.parse).filter((r) =>
-			r.type === "user" && JSON.stringify(r.message.content).includes("INLINE-PROMPT-274"));
-		assert.equal(users.length, 1, "the inline prompt must appear exactly once");
+		const inlineResult = await run(true);
+		assert.equal(inlineResult.hasSystemPrompt, false, "CC fixed the inline resume initialize race; revisit whether inline resume is now safe");
+		const stdinResult = await run(false);
+		assert.equal(stdinResult.hasSystemPrompt, true, "stdin delivery must include systemPrompt");
+		assert.equal(stdinResult.hasProbeTool, true, "stdin delivery must include SDK MCP tools");
 	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("forking at a thinking-only (invisible) assistant UUID fails because CC drops trailing invisible replies on load", { timeout: 20_000 }, async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "cc-invisible-fork-contract-"));
+	const requests = [];
+	const api = await stubApi(requests);
+	const session = createSession({ projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR, model: MODEL });
+	let q;
+	try {
+		session.addUserMessage("Think only.");
+		const thinkingUuid = session.addAssistantMessage([{ type: "thinking", thinking: "silent thought", signature: "sig-invisible" }]);
+		session.save();
+
+		q = query({
+			prompt: "follow up",
+			options: providerOptions({
+				cwd, resume: session.sessionId, forkSession: true, resumeSessionAt: thinkingUuid, maxTurns: 1,
+				env: {
+					...process.env,
+					ANTHROPIC_BASE_URL: api.url,
+					ENABLE_CLAUDEAI_MCP_SERVERS: "0",
+					DISABLE_AUTO_COMPACT: "1",
+					CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+					CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "1",
+				},
+			}),
+		});
+		let failed = "";
+		try {
+			for await (const msg of q) {
+				if (msg.type === "result" && msg.is_error) failed = JSON.stringify(msg);
+			}
+		} catch (error) {
+			failed = error instanceof Error ? error.message : String(error);
+		}
+		assert.ok(failed.length > 0 && requests.length === 0, "CC no longer rejects resumeSessionAt on a trailing thinking-only assistant reply");
+	} finally {
+		q?.close();
+		api.close();
+		deleteSession(session.sessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
 		rmSync(cwd, { recursive: true, force: true });
 	}
 });
