@@ -28,7 +28,8 @@ for (const file of ["settings.json", "settings.local.json"]) {
 		hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: `touch '${repoHookRan}'` }] }] },
 	}));
 }
-const requests = [], launches = [], env = {};
+const requests = [], requestBodies = [], launches = [], env = {};
+let thinkingOnlyReplies = 0;
 const server = createServer(async (request, response) => {
 	const chunks = [];
 	for await (const chunk of request) chunks.push(chunk);
@@ -38,8 +39,22 @@ const server = createServer(async (request, response) => {
 	}
 	const body = JSON.parse(Buffer.concat(chunks).toString());
 	requests.push(JSON.stringify(body.messages));
+	requestBodies.push(body);
 	const event = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
 	response.writeHead(200, { "content-type": "text/event-stream" });
+	if (thinkingOnlyReplies > 0) {
+		thinkingOnlyReplies--;
+		response.end([
+			event("message_start", { message: { id: `msg_${requests.length}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } }),
+			event("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "", signature: "" } }),
+			event("content_block_delta", { index: 0, delta: { type: "thinking_delta", thinking: "pondering silently" } }),
+			event("content_block_delta", { index: 0, delta: { type: "signature_delta", signature: "sig-thinking-only" } }),
+			event("content_block_stop", { index: 0 }),
+			event("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } }),
+			event("message_stop", {}),
+		].join(""));
+		return;
+	}
 	response.end([
 		event("message_start", { message: { id: `msg_${requests.length}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } }),
 		event("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
@@ -67,10 +82,10 @@ after(async () => {
 	rmSync(cwd, { recursive: true, force: true });
 });
 
-async function turn(messages, signal) {
-	const output = await provider.streamSimple(model, { messages, tools: [] }, { sessionId: "pi-native", signal, env: { PROVIDER_ENV_PROBE: "1" } }).result();
+async function turn(messages, signal, { tools = [], systemPrompt, expectAck = true } = {}) {
+	const output = await provider.streamSimple(model, { messages, tools, ...(systemPrompt ? { systemPrompt } : {}) }, { sessionId: "pi-native", signal, env: { PROVIDER_ENV_PROBE: "1" } }).result();
 	assert.equal(output.stopReason, "stop", output.errorMessage);
-	assert.deepEqual(output.content.filter((b) => b.type === "text").map((b) => b.text), ["ACK"]);
+	if (expectAck) assert.deepEqual(output.content.filter((b) => b.type === "text").map((b) => b.text), ["ACK"]);
 	return output;
 }
 
@@ -99,22 +114,25 @@ it("native Claude Code accepts import, restart fork and prefix-write launches", 
 	assert.equal(existsSync(repoHookRan), false, "a hook from the repo's .claude settings ran");
 });
 
-it("a compacted tool turn resumes once, keeping its steer and compaction notice (#274)", { timeout: 10_000 }, async () => {
+it("a compacted tool turn resumes via stdin with systemPrompt and MCP tools intact", { timeout: 15_000 }, async () => {
 	const calls = ["a", "b"].map((id) => ({ type: "toolCall", id: `toolu_${id}`, name: "read", arguments: { path: id } }));
 	const result = (id) => ({ role: "toolResult", toolCallId: `toolu_${id}`, toolName: "read", content: [{ type: "text", text: `result-${id}` }], isError: false, timestamp: 1 });
+	const probeTools = [{ name: "probe_tool", description: "Probe tool.", parameters: { type: "object", properties: {} } }];
 	const before = requests.length;
 	__test.markRebuildForSession("pi-native");
 	await turn([
 		user("read both files"), { ...say(""), content: calls },
 		result("a"), user("focus on the second file"), result("b"),
-	]);
+	], AbortSignal.timeout(10_000), { tools: probeTools, systemPrompt: "PI_SYSTEM_PROMPT_MARKER" });
 	assert.equal(requests.length, before + 1);
 	const request = requests.at(-1);
+	const body = requestBodies.at(-1);
 	for (const text of ["result-a", "result-b", "focus on the second file", "context was compacted"]) assert.ok(request.includes(text), text);
-	assert.doesNotMatch(request, /No response requested\./);
+	assert.ok(JSON.stringify(body.system ?? "").includes("PI_SYSTEM_PROMPT_MARKER"), "pi system prompt must reach the API");
+	assert.ok((body.tools ?? []).some((t) => t.name === "mcp__custom-tools__probe_tool"), "SDK MCP tools must reach the API");
 });
 
-for (const delivery of ["inline", "stdin"]) it(`a rebuilt transcript keeps its history when resuming via ${delivery} (#297)`, { timeout: 30_000 }, async () => {
+it("a rebuilt transcript keeps its history when resuming via prefix-write (#297)", { timeout: 30_000 }, async () => {
 	const first = user("first prompt");
 	const reply = await turn([first], AbortSignal.timeout(10_000));
 	const { model, promptDigest } = __test.getSharedSession("pi-native");
@@ -134,16 +152,31 @@ for (const delivery of ["inline", "stdin"]) it(`a rebuilt transcript keeps its h
 	writeFileSync(session.jsonlPath, [opening, answer, ...checkpoint, ...toolTurn].map((row) => JSON.stringify(row) + "\n").join(""));
 	__test.setSharedSession("pi-native", state);
 
-	const suffix = delivery === "stdin" ? [user("what did you read?"), say("an imported answer")] : [];
+	const suffix = [user("what did you read?"), say("an imported answer")];
 	const before = requests.length;
 	await turn([...priors, ...suffix, user("continue after the read")], AbortSignal.timeout(10_000));
 	const launch = launches.at(-1);
 	assert.ok(launch.resume && launch.resume !== session.sessionId, "resumes the rebuilt transcript");
 	assert.equal(launch.forkSession, undefined);
-	assert.equal(launch.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN, delivery === "inline" ? "1" : undefined);
+	assert.equal(launch.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN, undefined);
 	assert.equal(requests.length, before + 1);
 	assert.match(requests.at(-1), /result-a.*continue after the read/);
-	if (delivery === "stdin") assert.match(requests.at(-1), /what did you read\?.*an imported answer/);
+	assert.match(requests.at(-1), /what did you read\?.*an imported answer/);
+});
+
+it("a restart after a thinking-only reply succeeds without forking at the invisible assistant UUID", { timeout: 30_000 }, async () => {
+	__test.resetSharedSession();
+	const first = user("think silently");
+	// CC retries once when a reply has no visible output; serve thinking-only to both.
+	thinkingOnlyReplies = 2;
+	const silentReply = await turn([first], AbortSignal.timeout(10_000), { expectAck: false });
+	assert.equal(silentReply.content.some((b) => b.type === "thinking"), true);
+	assert.equal(silentReply.content.some((b) => b.type === "text" || b.type === "toolCall"), false);
+	const saved = __test.getSharedSession("pi-native");
+	assert.equal(saved.cuttable.at(-1), false, "thinking-only reply must not be cuttable");
+	__test.forgetSessionMemory();
+	await turn([first, silentReply, user("try again")], AbortSignal.timeout(10_000));
+	assert.equal(launches.at(-1).forkSession, undefined, "must not fork at the invisible assistant UUID");
 });
 
 it("Claude Code's reserved transcript markers reach the API through stdin", async () => {

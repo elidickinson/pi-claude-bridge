@@ -94,10 +94,13 @@ function fakeQuery({ options, prompt }) {
 			if (stopped) return;
 		}
 		if (!script.error) {
-			const value = record("assistant", [{ type: "text", text: "answer" }]);
+			const content = script.thinkingOnly
+				? [{ type: "thinking", thinking: "pondering", signature: "sig-thinking-only" }]
+				: [{ type: "text", text: "answer" }];
+			const value = record("assistant", content);
 			yield { type: "assistant", parent_tool_use_id: null, uuid: value.uuid, message: { id: `answer-${id}`, model: model.id, content: value.message.content } };
 		}
-		yield { type: "result", subtype: "success", is_error: Boolean(script.error), result: script.error ?? "answer", session_id: id };
+		yield { type: "result", subtype: "success", is_error: Boolean(script.error), result: script.error ?? (script.thinkingOnly ? "" : "answer"), session_id: id };
 	})();
 	gen.interrupt = async () => {};
 	gen.close = () => { stopped = true; release(); if (!child.killed) child.kill("SIGTERM"); };
@@ -359,27 +362,42 @@ it("a synthetic durable-host continuation is grouped with its next assistant, no
 	assert.equal(resolveRecordingCut(records, state, 4).uuid, state.uuids[3]);
 });
 
-it("a user/extension message after an unparked tool result is written inline, replayed by UUID, and reused on the next turn (#274)", async () => {
+it("a user/extension message after an unparked tool result is delivered via stdin and reused on the next turn", async () => {
 	const ask = user("tool"), notice = user("[budget notice]"), controller = new AbortController();
 	scripts.push({ tool: true });
 	const tool = await call([ask], controller.signal).result();
 	controller.abort();
 	scripts.push({});
 	const answer = await call([ask, tool, toolResult, notice]).result();
-	assert.equal(calls[1].resumed, true);
-	assert.equal(calls[1].options.forkSession, undefined, "inline prompt writes a prefix session instead of forking");
-	assert.equal(calls[1].options.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS, "0");
+	assert.equal(calls[1].resumed, false);
+	assert.equal(calls[1].options.forkSession, undefined, "unparked tool result prefix-writes instead of forking");
+	assert.equal(calls[1].options.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS, "1");
 	const state = __test.getSharedSession("pi");
 	assert.deepEqual(state.digests, digestMessages([ask, tool, toolResult, notice, answer]));
 	const records = readFileSync(calls[1].path, "utf8").trim().split("\n").map(JSON.parse)
 		.filter((r) => r.type === "user" || r.type === "assistant");
-	assert.equal(records.filter((r) => r.message?.content === "[budget notice]").length, 1, "no duplicate user record");
-	assert.equal(records[3].uuid, state.uuids[3], "LiveRecording anchored the replayed inline UUID");
+	assert.equal(records.filter((r) => JSON.stringify(r.message?.content).includes("[budget notice]")).length, 1, "no duplicate user record");
+	assert.equal(records[3].uuid, state.uuids[3], "LiveRecording anchored the replayed stdin UUID");
 	// Next ordinary turn reuses the session cleanly.
 	scripts.push({});
 	await call([ask, tool, toolResult, notice, answer, user("next")]).result();
 	assert.equal(calls[2].resumed, false);
 	assert.equal(calls[2].options.resume, calls[1].options.resume);
+});
+
+it("a thinking-only assistant reply is not cuttable, so a restart does not fork at its UUID", async () => {
+	const ask = user("think");
+	scripts.push({ thinkingOnly: true });
+	const reply = await call([ask]).result();
+	const saved = __test.getSharedSession("pi");
+	assert.deepEqual(saved.cuttable, [true, false], "thinking-only assistant reply must not be cuttable");
+	await calls[0].exited;
+	__test.forgetSessionMemory();
+	scripts.push({});
+	await call([ask, reply, user("continue")]).result();
+	assert.equal(calls[1].options.forkSession, undefined, "must prefix-write instead of forking at an invisible assistant UUID");
+	assert.equal(calls[1].options.resumeSessionAt, undefined);
+	assert.notEqual(calls[1].options.resume, saved.ccSessionId);
 });
 
 it("a restart reloads the persisted pointer dirty and forks at its last valid cut", async () => {

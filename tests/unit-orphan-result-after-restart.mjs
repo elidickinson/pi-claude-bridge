@@ -107,7 +107,7 @@ beforeEach(() => {
 afterEach(() => setQuery(null));
 
 describe("tool result with no parked query", () => {
-	it("after a restart, starts a fresh query that answers the turn", async () => {
+	it("after a restart, starts a fresh query that answers the turn via stdin", async () => {
 		// A new process: the history ends at a checkpointed tool result, and no
 		// query of this process ever parked on it or was aborted.
 		scripts.push({ label: "resumed", steps: [init("cc-resumed"), ...text("answer after restart"), result("answer after restart")] });
@@ -115,9 +115,9 @@ describe("tool result with no parked query", () => {
 			{ sessionId: "pi-restarted" }).result();
 
 		assert.equal(calls.length, 1, "the result carries the turn into a fresh query");
-		assert.equal(calls[0].resumed, true, "Claude Code resumes the interrupted turn instead of reading a prompt (#274)");
-		assert.equal(calls[0].options.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS, "0");
-		assert.equal(calls[0].stdinPrompts.length, 0);
+		assert.equal(calls[0].resumed, false, "continuation prompt goes over stdin after initialize");
+		assert.equal(calls[0].options.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS, "1");
+		assert.equal(calls[0].stdinPrompts.length, 1);
 		assert.match(calls[0].prompt, /interrupted and resumed/);
 		assert.equal(replyText(reply), "answer after restart");
 	});
@@ -149,20 +149,21 @@ describe("tool result with no parked query", () => {
 		assert.equal(calls[0].options.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS, "1");
 	});
 
-	it("a user/extension message after an unparked tool result is written inline and resumed without a synthetic filler (#274)", async () => {
-		scripts.push({ label: "inline", steps: [init("cc-inline"), ...text("continued with notice"), result("continued with notice")] });
+	it("a user/extension message after an unparked tool result is delivered over stdin without inline resume", async () => {
+		scripts.push({ label: "stdin", steps: [init("cc-stdin"), ...text("continued with notice"), result("continued with notice")] });
 		const reply = await streamSimple(model, {
 			messages: [user("read a"), toolCall("toolu_12"), toolResult("toolu_12"), user("[budget notice: 80% used]")],
 			tools: [],
-		}, { sessionId: "pi-inline" }).result();
+		}, { sessionId: "pi-stdin" }).result();
 		assert.equal(calls.length, 1);
-		assert.equal(calls[0].resumed, true);
-		assert.equal(calls[0].stdinPrompts.length, 0);
+		assert.equal(calls[0].resumed, false);
+		assert.equal(calls[0].options.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS, "1");
+		assert.equal(calls[0].stdinPrompts.length, 1);
 		assert.equal(calls[0].prompt, "[budget notice: 80% used]");
 		assert.equal(replyText(reply), "continued with notice");
 	});
 
-	it("after compaction rewrote the history, tells Claude Code its context was compacted", async () => {
+	it("after compaction rewrote the history, tells Claude Code its context was compacted via stdin", async () => {
 		// An overflow: pi compacts with no query parked, then retries from the
 		// rewritten history, which ends at a tool result.
 		markRebuildForSession("pi-compacted", "session_compact:overflow");
@@ -171,7 +172,8 @@ describe("tool result with no parked query", () => {
 			{ sessionId: "pi-compacted" }).result();
 
 		assert.equal(calls.length, 1);
-		assert.equal(calls[0].resumed, true);
+		assert.equal(calls[0].resumed, false);
+		assert.equal(calls[0].stdinPrompts.length, 1);
 		assert.match(calls[0].prompt, /context was compacted/);
 	});
 

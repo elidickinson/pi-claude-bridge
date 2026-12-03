@@ -68,25 +68,6 @@ describe("digest session decisions", () => {
 		assert.deepEqual(synced.recorded.digests, digestMessages(rewrite));
 		assert.deepEqual(readFileSync(session.jsonlPath), before);
 	});
-	it("an inline prompt tail prefix-writes priors plus the trailing user prompt without adding it to recorded (#274)", () => {
-		const priors = [user("read"), calls("A"), result("A")];
-		const { session } = seed(priors);
-		const synced = __test.syncSharedSession([...priors, user("follow up")], cwd, new Map(), "sonnet", "pi", undefined, "", "follow up");
-		assert.notEqual(synced.sessionId, session.sessionId);
-		assert.equal(synced.forkAt, undefined);
-		assert.ok(synced.inlinePromptUuid);
-		assert.deepEqual(synced.recorded.digests, digestMessages(priors), "recorded covers priors only; LiveRecording tracks the inline prompt");
-		const records = readFileSync(getSessionPath(synced.sessionId, cwd, process.env.CLAUDE_CONFIG_DIR), "utf8").trim().split("\n").map(JSON.parse)
-			.filter((r) => r.type === "user" || r.type === "assistant");
-		assert.equal(records.at(-1).uuid, synced.inlinePromptUuid);
-		assert.equal(records.at(-1).message.content, "follow up");
-		assert.equal(records.at(-2).message.content[0].type, "tool_result");
-	});
-	it("does not inline after an unmatched tool result is dropped and leaves an assistant tail", () => {
-		const messages = [user("read"), say("answer"), result("unmatched"), user("follow up")];
-		const synced = __test.syncSharedSession(messages, cwd, new Map(), "sonnet", "pi", undefined, "", "follow up");
-		assert.equal(synced.inlinePromptUuid, undefined);
-	});
 	it("model changes rotate even for equal history", () => {
 		const priors = [user("hi"), say("hello")];
 		const { session } = seed(priors);
@@ -265,6 +246,19 @@ describe("actual import recording", () => {
 		const messages = [user("hi"), assistant([]), assistant([])];
 		const { recorded } = imported(messages);
 		assert.deepEqual(compareHistory(digestMessages(messages), recorded), { commonPrefix: 3, cutCount: 1, equal: true });
+	});
+	it("thinking-only and whitespace-only assistant replies are not cuttable", () => {
+		const thinkingOnly = assistant([{ type: "thinking", thinking: "pondering", thinkingSignature: "sig-1" }]);
+		const whitespaceOnly = assistant([{ type: "text", text: "   \n\t " }]);
+		const withText = assistant([{ type: "thinking", thinking: "pondering", thinkingSignature: "sig-2" }, { type: "text", text: "answer" }]);
+		const { recorded } = imported([user("q1"), thinkingOnly, user("q2"), whitespaceOnly, user("q3"), withText]);
+		assert.deepEqual(recorded.cuttable, [true, false, true, false, true, true]);
+		assert.deepEqual(compareHistory(digestMessages([user("q1"), thinkingOnly]), recorded), { commonPrefix: 2, cutCount: 1, equal: false });
+		// Dirty tail ending on a thinking-only reply prefix-writes from the prior user instead of forking at the invisible assistant UUID.
+		const priors = [user("q1"), thinkingOnly];
+		seed(priors, { dirtyTail: true });
+		const synced = sync([...priors, user("retry")]);
+		assert.equal(synced.forkAt, undefined, "must not fork at an invisible assistant UUID");
 	});
 	it("rejects absent/misaligned arrays and invalid nullable boundaries", () => {
 		for (const state of [{}, { digests: [], uuids: [] }, { digests: ["d"], uuids: [], cuttable: [] }, { digests: ["d"], uuids: [null], cuttable: [true] }, { digests: ["d"], uuids: [""], cuttable: [false] }]) assert.throws(() => compareHistory([], state));
