@@ -727,7 +727,7 @@ function syncSharedSession(
 	let prefix: ReturnType<typeof readTranscript> = [];
 	let parentUuid: string | undefined;
 	if (row === 6 || row === 7) {
-		const transcript = readTranscript(state!);
+		const transcript = readTranscript(state!, accountClaudeDir(account));
 		const cut = resolveRecordingCut(transcript, state!, compared.cutCount);
 		recorded = prefixRecording(state!, compared.cutCount);
 		if (row === 6) {
@@ -743,7 +743,7 @@ function syncSharedSession(
 	} else {
 		// Nothing is kept, but the old transcript's @file expansions and tool results
 		// still belong to messages pi kept unchanged.
-		const transcript = state ? readTranscript(state) : [];
+		const transcript = state ? readTranscript(state, accountClaudeDir(account)) : [];
 		recorded = importHistory(session, priors, customToolNameToSdk, collectCarriedAttachments(transcript), recordedToolResults(transcript, state?.digests ?? [], priors), account.id);
 	}
 	// History repair can move results ahead of a steer or drop an unmatched
