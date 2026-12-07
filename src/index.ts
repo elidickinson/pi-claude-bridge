@@ -2131,8 +2131,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				outputStyle: "default",
 			},
 			systemPrompt: providerSettings.systemPromptPreset
-				? { type: "preset", preset: providerSettings.systemPromptPreset, append: sessionPrompt || undefined }
-				: sessionPrompt || undefined,
+				? { type: "preset", preset: providerSettings.systemPromptPreset, append: sessionPrompt ?? undefined }
+				: sessionPrompt ?? undefined,
 			model: cliModel,
 			strictMcpConfig: strictMcpConfigEnabled,
 			extraArgs,
