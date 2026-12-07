@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync }
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { InvalidRecordingError, validateRecording, type SessionState } from "./session-sync.js";
+import type { StoredInstructions } from "./instructions.js";
 
 const FORMAT_VERSION = 1;
 
@@ -65,11 +66,21 @@ export function loadSessionState(piSessionId: string, onReject: (message: string
 		cwd: stored.cwd as string,
 		model: stored.model as string,
 		promptDigest: stored.promptDigest as string,
+		...(validInstructions(stored.instructions) ? { instructions: stored.instructions } : {}),
 		digests: stored.digests as string[],
 		uuids: stored.uuids as (string | null)[],
 		cuttable: stored.cuttable as boolean[],
 		dirtyTail: true,
 	};
+}
+
+/** Stored instructions are an optimization: a malformed record is dropped, never fatal. */
+function validInstructions(value: unknown): value is StoredInstructions {
+	if (value === null || typeof value !== "object") return false;
+	const v = value as Record<string, unknown>;
+	return typeof v.text === "string" && typeof v.toolsDigest === "string" && (v.preset === null || typeof v.preset === "string")
+		&& v.sections !== null && typeof v.sections === "object" && !Array.isArray(v.sections)
+		&& Object.values(v.sections as object).every((s) => typeof s === "string");
 }
 
 export function saveSessionState(piSessionId: string, state: SessionState): void {
@@ -88,6 +99,7 @@ export function saveSessionState(piSessionId: string, state: SessionState): void
 		cwd: state.cwd,
 		model: state.model,
 		promptDigest: state.promptDigest,
+		...(state.instructions ? { instructions: state.instructions } : {}),
 		digests: state.digests,
 		uuids: state.uuids,
 		cuttable: state.cuttable,
