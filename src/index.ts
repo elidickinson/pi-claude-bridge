@@ -2039,6 +2039,18 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		const thinking = thinkingForReasoning(model, options?.reasoning);
 
 		const extraArgs: Record<string, string | null> = { "replay-user-messages": null };
+		// An inline resume starts during CC's startup, and can reach the API before CC
+		// reads the SDK's initialize, which registers pi's tools (#306). This flag makes
+		// CC read initialize first. The SDK only adds it itself when neither a custom
+		// spawn nor an executable is set, and we set both.
+		// This works because initialize already lists pi's tools: the SDK asks our MCP
+		// server for them and waits up to 250ms. Our tools/list handler answers
+		// synchronously, so it always makes it. If the handler ever becomes async, or
+		// CLAUDE_AGENT_SDK_DISABLE_MCP_MANIFESTS=1 is set in pi's environment, CC fetches
+		// the tools later and an inline resume can again start without them. Declaring
+		// the server up front fixed that in a probe on CC 2.1.321:
+		// --mcp-config '{"mcpServers":{"custom-tools":{"type":"sdk","name":"custom-tools"}}}'
+		if (inlinePromptUuid) extraArgs["await-initialize"] = null;
 		// Opus 4.7 defaults thinking.display to "omitted" (empty thinking text in stream).
 		// Force summarized so thinking_delta events arrive. See anthropics/claude-agent-sdk-python#830.
 		if (effort) extraArgs["thinking-display"] = "summarized";
