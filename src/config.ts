@@ -32,6 +32,10 @@ export interface Config {
 		// off, making pi's prompt the whole system prompt. Any other value is a startup
 		// error. Loaded config holds "claude_code" when on and omits the key when off.
 		systemPromptPreset?: "claude_code" | false | null;
+		// Keep the Claude Code session when only pi's prompt sections change, and pass the
+		// changed sections with the next prompt as a <system-reminder> instead of importing
+		// the whole conversation again (#310). Off by default.
+		appendChangedInstructions?: boolean;
 	};
 }
 
