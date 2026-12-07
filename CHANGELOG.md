@@ -2,8 +2,8 @@
 
 ## UNRELEASED
 
-- **Fix: pi's tools could be missing on the turn after an abort (#306)** — A prompt sent after an aborted tool call, a restart or a compaction could reach the model before Claude Code had registered pi's tools, so the turn ended without calling any. Thanks @Zikoat and @Termina1.
-- **Fix: the turn after a thinking-only reply could fail or get a filler reply (#305)** — After a thinking-only reply, the next prompt could fail on restart or include a synthetic "No response requested." reply. Thanks @Termina1.
+- **Fix: the turn after an abort no longer starts without pi's tools (#306)** — After an aborted tool call, a restart or a compaction, Claude Code could send the next prompt before registering pi's tools, so the model couldn't call any. Thanks @Zikoat and @Termina1.
+- **Fix: no crash or filler reply after a thinking-only reply (#305)** — The next prompt could fail after a restart with `No message found with message.uuid`, or arrive behind a synthetic "No response requested." reply. Thanks @Termina1.
 - **Fix: no `<total_tokens>` countdown reminders** — On Haiku 5.5, Sonnet 4.6 and older models, Claude Code no longer adds a made-up "tokens left" budget after every prompt and tool result.
 
 ## 0.13.2 — 2026-11-30
