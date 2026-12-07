@@ -166,6 +166,28 @@ describe("digest session decisions", () => {
 	});
 });
 
+describe("a recorded boundary the transcript lacks (#290)", () => {
+	// An aborted turn can record an anchor Claude Code never appended; every later
+	// cut then threw before the fix. Both cut paths must rebuild from pi's history.
+	const lose = (state, slot) => __test.setSharedSession("pi", { ...state, uuids: state.uuids.map((uuid, i) => (i === slot ? "9d93ea87-c124-464a-bb00-000000000001" : uuid)) });
+	for (const [name, next, slot] of [
+		["a prefix write (pi history changed after the cut)", [user("hi"), say("hello"), user("more"), say("rewritten")], 2],
+		["a fork (pi history is a prefix of the recording)", [user("hi"), say("hello")], 1],
+	]) it(`${name} rebuilds from pi's history instead of throwing`, () => {
+		const { session, state } = seed([user("hi"), say("hello"), user("more"), say("again")]);
+		lose(state, slot);
+		const before = readFileSync(session.jsonlPath);
+		const synced = sync([...next, user("next")]);
+		assert.notEqual(synced.sessionId, session.sessionId);
+		assert.equal(synced.forkAt, undefined);
+		assert.deepEqual(synced.recorded.digests, digestMessages(next));
+		const texts = readFileSync(getSessionPath(synced.sessionId, cwd, process.env.CLAUDE_CONFIG_DIR), "utf8").trim().split("\n").map(JSON.parse)
+			.filter((r) => r.type === "user" || r.type === "assistant").map((r) => JSON.stringify(r.message.content));
+		for (const m of next) assert.ok(texts.some((t) => t.includes(typeof m.content === "string" ? m.content : m.content[0].text)), `${JSON.stringify(m.content)} is in the rebuilt transcript`);
+		assert.deepEqual(readFileSync(session.jsonlPath), before, "the old transcript is left alone");
+	});
+});
+
 describe("actual import recording", () => {
 	function imported(messages) {
 		const session = createSession({ projectPath: cwd });

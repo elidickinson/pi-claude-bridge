@@ -662,9 +662,23 @@ function syncSharedSession(
 	let recorded: Recording;
 	let prefix: ReturnType<typeof readTranscript> = [];
 	let parentUuid: string | undefined;
+	// A turn cut short can leave a recorded anchor Claude Code never appended, or a
+	// file whose chain no longer reaches it (#290, #272). Keeping a prefix is then
+	// impossible; rebuild from pi's history instead of failing every later turn.
+	let kept: { transcript: ReturnType<typeof readTranscript>; cut: ReturnType<typeof resolveRecordingCut> } | null = null;
 	if (row === 6 || row === 7) {
 		const transcript = readTranscript(state!);
-		const cut = resolveRecordingCut(transcript, state!, compared.cutCount);
+		try {
+			kept = { transcript, cut: resolveRecordingCut(transcript, state!, compared.cutCount) };
+		} catch (error) {
+			const message = errorMessage(error);
+			if (!/is absent from the transcript|is not on the primary parent chain|Cycle in session parent chain|Session cut includes later pi content/.test(message)) throw error;
+			debug(`sync: cannot keep a prefix (${message}); importing pi history ${sessionTag(piSessionId)}`);
+			traceEvent("cut-unresolved", { callId: traceCallId, piSessionId: piSessionId ?? null, ccSession: state!.ccSessionId, row, error: message });
+		}
+	}
+	if (kept) {
+		const { transcript, cut } = kept;
 		recorded = prefixRecording(state!, compared.cutCount);
 		if (row === 6) {
 			decision("fork", targetSessionId);
@@ -692,7 +706,7 @@ function syncSharedSession(
 	if (!parentUuid) session.save();
 	const records = parentUuid ? savePrefixSession(session, prefix, parentUuid) : session.records.length;
 	if (records) verifyWrittenSession(session.jsonlPath, targetSessionId, records, cwd);
-	decision(row === 7 ? "prefix-write" : records ? "rebuild" : "clean-start", targetSessionId);
+	decision(row === 7 && kept ? "prefix-write" : records ? "rebuild" : "clean-start", targetSessionId);
 	traceEvent("rebuild-written", { callId: traceCallId, piSessionId: piSessionId ?? null, ccSessionAfter: targetSessionId, records });
 	debugSessionPaths(targetSessionId.slice(0, 8), cwd, session.jsonlPath);
 	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, ...(inlinePromptUuid ? { inlinePromptUuid } : {}), recorded, state };
