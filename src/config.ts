@@ -32,6 +32,9 @@ export interface Config {
 		// off, making pi's prompt the whole system prompt. Any other value is a startup
 		// error. Loaded config holds "claude_code" when on and omits the key when off.
 		systemPromptPreset?: "claude_code" | false | null;
+		// Append one fixed sentence telling the model that pi's tools are called by their
+		// `mcp__custom-tools__` names (#293). Off by default.
+		toolNamePrefixNote?: boolean;
 	};
 }
 

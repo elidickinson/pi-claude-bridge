@@ -13,6 +13,7 @@ import { readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSes
 import { debugLogPath, diagLogPath } from "./log-paths.js";
 import { applyLongContext, buildModels, claudeCodeModelId, extraUsageByChoice, type LongContextSettings } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
+import { promptDigestInput, withToolNameNote } from "./tool-names.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { digestMessage, digestMessages } from "./message-digests.js";
@@ -1966,7 +1967,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// Read before the consume below: with no query parked (an overflow retried
 		// after compaction), the session's mark is the only sign of the rewrite.
 		const historyRewritten = rewrittenUnderQuery || (piSessionId !== null && historyRewrittenBySession.has(piSessionId));
-		const promptDigest = createHash("sha256").update(JSON.stringify([providerSettings.systemPromptPreset ?? null, systemPromptText ?? ""])).digest("hex");
+		const toolNameNote = providerSettings.toolNamePrefixNote === true;
+		const promptDigest = createHash("sha256").update(promptDigestInput(providerSettings.systemPromptPreset, systemPromptText, toolNameNote)).digest("hex");
 		const promptBlocks = extractUserPromptBlocks(context.messages);
 		let promptText = extractUserPrompt(context.messages) ?? "";
 		if (!promptText && !promptBlocks && (historyRewritten || unparkedToolResult)) {
@@ -2106,8 +2108,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				outputStyle: "default",
 			},
 			systemPrompt: providerSettings.systemPromptPreset
-				? { type: "preset", preset: providerSettings.systemPromptPreset, append: systemPromptText ?? undefined }
-				: systemPromptText ?? undefined,
+				? { type: "preset", preset: providerSettings.systemPromptPreset, append: withToolNameNote(systemPromptText, toolNameNote) }
+				: withToolNameNote(systemPromptText, toolNameNote),
 			model: cliModel,
 			strictMcpConfig: strictMcpConfigEnabled,
 			extraArgs,
