@@ -4,6 +4,7 @@
 
 - **Fix: the turn after an abort no longer starts without pi's tools (#306)** — After an aborted tool call, a restart or a compaction, Claude Code could send the next prompt before registering pi's tools, so the model couldn't call any. Thanks @Zikoat and @Termina1.
 - **Fix: no crash or filler reply after a thinking-only reply (#305)** — The next prompt could fail after a restart with `No message found with message.uuid`, or arrive behind a synthetic "No response requested." reply. Thanks @Termina1.
+- **Fix: no stuck `Session boundary … is absent from the transcript` errors (#290)** — After Claude Code retried an empty stream without streaming, the bridge could save an id missing from its transcript and fail every later turn; sessions already stuck recover. Thanks @MataM15 and @noahreese-dev.
 - **Fix: no `<total_tokens>` countdown reminders** — On Haiku 5.5, Sonnet 4.6 and older models, Claude Code no longer adds a made-up "tokens left" budget after every prompt and tool result.
 
 ## 0.13.2 — 2026-11-30

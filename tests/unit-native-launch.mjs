@@ -31,6 +31,7 @@ for (const file of ["settings.json", "settings.local.json"]) {
 }
 const requests = [], launches = [], env = {};
 let thinkingOnlyReplies = 0;
+let fallbackReplies = 0;
 const server = createServer(async (request, response) => {
 	const chunks = [];
 	for await (const chunk of request) chunks.push(chunk);
@@ -40,6 +41,19 @@ const server = createServer(async (request, response) => {
 	}
 	const body = JSON.parse(Buffer.concat(chunks).toString());
 	requests.push(JSON.stringify(body.messages));
+	// An empty stream makes Claude Code retry without streaming; the JSON reply
+	// lands as one multi-block record whose SDK uuids are per-block aliases (#290).
+	if (fallbackReplies > 0 && body.stream) {
+		fallbackReplies--;
+		response.writeHead(200, { "content-type": "text/event-stream" });
+		response.end("");
+		return;
+	}
+	if (!body.stream) {
+		response.writeHead(200, { "content-type": "application/json" });
+		response.end(JSON.stringify({ id: `msg_${requests.length}`, type: "message", role: "assistant", model: body.model, content: [{ type: "text", text: "FALLBACK ONE" }, { type: "text", text: "FALLBACK TWO" }], stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 10, output_tokens: 2 } }));
+		return;
+	}
 	const event = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
 	response.writeHead(200, { "content-type": "text/event-stream" });
 	const thinkingOnly = thinkingOnlyReplies > 0;
@@ -184,4 +198,13 @@ for (const restart of [true, false]) it(`a turn after a thinking-only reply resu
 	const request = requests.at(-1);
 	for (const prompt of ["think silently", "try again"]) assert.equal(request.split(prompt).length, 2, `"${prompt}" is sent once`);
 	for (const text of ["pondering silently", "no visible output", "No response requested.", "incompatible content omitted"]) assert.ok(!request.includes(text), text);
+});
+
+it("a non-streaming fallback reply survives a restart (#290)", { timeout: 30_000 }, async () => {
+	__test.resetSharedSession();
+	fallbackReplies = 1;
+	const first = user("trigger the fallback");
+	const reply = await turn([first], AbortSignal.timeout(10_000), ["FALLBACK ONE", "FALLBACK TWO"]);
+	__test.forgetSessionMemory();
+	await turn([first, reply, user("after restart")], AbortSignal.timeout(10_000));
 });

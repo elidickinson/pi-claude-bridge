@@ -27,9 +27,18 @@ export function readTranscript(state: Pick<SessionState, "ccSessionId" | "cwd">)
 	return records.filter((r) => !AUDIT.has(r.type)) as RecordEntry[];
 }
 
-/** -1 when absent: a record by its own uuid or a steer's queued_command source_uuid. */
+/** -1 when absent: a record by its own uuid or a steer's queued_command source_uuid.
+ * CC sends each block of a multi-block record (a non-streaming retry's reply) to
+ * the SDK as its own message, under the record's uuid with the last 12 hex digits
+ * replaced by the block index. */
 function findBoundary(records: readonly RecordEntry[], uuid: string): number {
-	return records.findIndex((r) => r.uuid === uuid || (r.type === "attachment" && r.attachment?.type === "queued_command" && r.attachment.source_uuid === uuid));
+	const exact = records.findIndex((r) => r.uuid === uuid || (r.type === "attachment" && r.attachment?.type === "queued_command" && r.attachment.source_uuid === uuid));
+	if (exact >= 0) return exact;
+	const block = Number.parseInt(uuid.slice(24), 16);
+	return records.findIndex((r) => {
+		const content = (r as { message?: { content?: unknown } }).message?.content;
+		return r.uuid?.startsWith(uuid.slice(0, 24)) && Array.isArray(content) && content.length > block;
+	});
 }
 
 function boundaryIndex(records: readonly RecordEntry[], uuid: string | null): number {
