@@ -747,6 +747,9 @@ export const __test = {
 	resetAskClaudeWarning() {
 		askClaudeWarningShown = false;
 	},
+	resetRateLimitWarn() {
+		Object.assign(rateLimitWarn, { step: null, threshold: undefined, unplannedOverage: false });
+	},
 	toBridgeContext,
 	isolatedStreamFn,
 	effortForReasoning,
@@ -829,6 +832,11 @@ const activeQueryContexts = new Set<QueryContext>();
 // Whoever had the old askClaude setting on lost the tool on upgrade. Warned at most once
 // per module instance, which pi's per-session reruns of the factory below share.
 let askClaudeWarningShown = false;
+
+// Plan usage is per account, so its notices are deduped across queries and sessions:
+// the highest 5% utilization step and threshold warned about, and whether a request
+// was already reported as billed to Extra Usage with the plan limit not reached.
+const rateLimitWarn = { step: null as number | null, threshold: undefined as number | undefined, unplannedOverage: false };
 
 /** Close every query a shutting-down pi session still holds, keeping its progress
  *  for a later resume. Scoped to that session: subagents run in the parent's
@@ -1567,8 +1575,8 @@ async function consumeQuery(
 			// CC sets isUsingOverage only when a rejected plan window is served from Extra
 			// Usage; overageInUse alone means the request was billed there anyway.
 			if (info?.overageInUse === true && info.status !== "rejected" && info.isUsingOverage !== true
-				&& !extraUsageByChoice(model, longContextSettings) && !queryCtx.warnedUnplannedOverage) {
-				queryCtx.warnedUnplannedOverage = true;
+				&& !extraUsageByChoice(model, longContextSettings) && !rateLimitWarn.unplannedOverage) {
+				rateLimitWarn.unplannedOverage = true;
 				piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
 			}
 			if (info?.status === "rejected") {
@@ -1576,8 +1584,8 @@ async function consumeQuery(
 				queryCtx.rateLimitRejection = info;
 				// The "rate limit reached" notice below supersedes warnings; re-arm so the next
 				// window's warnings fire even if it opens straight into allowed_warning.
-				queryCtx.lastRateLimitWarnStep = null;
-				queryCtx.lastRateLimitWarnThreshold = undefined;
+				rateLimitWarn.step = null;
+				rateLimitWarn.threshold = undefined;
 				// resetsAt is Unix seconds, not milliseconds.
 				const resetsAt = info.resetsAt ? new Date(info.resetsAt * 1000).toLocaleTimeString() : undefined;
 				// isUsingOverage: the plan limit is hit but Extra Usage is serving (and billing) requests.
@@ -1586,18 +1594,18 @@ async function consumeQuery(
 					: `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — resets at ${resetsAt ?? "unknown"}`, "warning");
 			} else if (info?.status === "allowed") {
 				// Back under the threshold (window reset) — re-arm the warning dedupe.
-				queryCtx.lastRateLimitWarnStep = null;
-				queryCtx.lastRateLimitWarnThreshold = undefined;
+				rateLimitWarn.step = null;
+				rateLimitWarn.threshold = undefined;
 			} else if (info?.status === "allowed_warning") {
 				// utilization is a fraction (0..1); allowed_warning fires once it crosses surpassedThreshold.
 				const percent = Math.round((info.utilization ?? 0) * 100);
 				// The SDK emits one event per request, so only re-notify when the level
 				// rises past a new 5% step or the threshold changes.
 				const step = Math.floor(percent / 5);
-				const rose = queryCtx.lastRateLimitWarnStep === null || step > queryCtx.lastRateLimitWarnStep;
-				if (rose || info.surpassedThreshold !== queryCtx.lastRateLimitWarnThreshold) {
-					queryCtx.lastRateLimitWarnStep = step;
-					queryCtx.lastRateLimitWarnThreshold = info.surpassedThreshold;
+				const rose = rateLimitWarn.step === null || step > rateLimitWarn.step;
+				if (rose || info.surpassedThreshold !== rateLimitWarn.threshold) {
+					rateLimitWarn.step = step;
+					rateLimitWarn.threshold = info.surpassedThreshold;
 					piUI?.notify(`Claude rate limit warning: ${percent}% used (${info.rateLimitType ?? ""})`, "warning");
 				}
 			}
