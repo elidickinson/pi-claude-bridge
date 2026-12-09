@@ -2,6 +2,7 @@
 
 ## 0.13.3 — 2026-12-09
 
+- **Opt-in: name pi's tools the way Claude Code accepts them (#293)** — With `provider.toolNamePrefixNote` on, one fixed sentence after pi's prompt says its tools are called `mcp__custom-tools__<name>`, so a model following pi's bare tool names doesn't lose a round trip to "No such tool available".
 - **Fix: the turn after an abort no longer starts without pi's tools (#306)** — After an aborted tool call, a restart or a compaction, Claude Code could send the next prompt before registering pi's tools, so the model couldn't call any. Thanks @Zikoat and @Termina1.
 - **Fix: resume cleanly after a thinking-only reply (#305)** — The next prompt no longer fails or replays Claude Code's hidden retry prompt or filler reply, even in older sessions. Thanks @Termina1.
 - **Fix: no stuck `Session boundary … is absent from the transcript` errors (#290)** — After Claude Code retried an empty stream without streaming, the bridge could save an id missing from its transcript and fail every later turn; sessions already stuck recover. Thanks @MataM15 and @noahreese-dev.

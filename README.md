@@ -67,6 +67,7 @@ Create `~/.pi/agent/claude-bridge.json`
 - `strictMcpConfig` - block MCP servers from `~/.claude.json` / `.mcp.json` (default `true`). Cloud MCP (Gmail/Drive via claude.ai OAuth) is always blocked.
 - `autoMemoryEnabled` - enable Claude Code's auto-memory system (default `false`).
 - `systemPromptPreset` - Claude Code's own system prompt goes in front, with pi's whole prompt appended (default `"claude_code"`). Set to `false` to make pi's prompt the whole system prompt.
+- `toolNamePrefixNote` - set to `true` to append one fixed sentence to pi's prompt saying that its tools are called `mcp__custom-tools__<name>` (default `false`). pi's prompt names tools by their pi names (`bash`, `read`), which Claude Code rejects, so a model that follows it loses a round trip on a retry with the full name (#293). The sentence is the same on every request; turning it on or off rebuilds the session once.
 - `pathToClaudeCodeExecutable` - path to the `claude` binary. Useful if your OS/filesystem has the SDK's bundled musl/glibc binaries in a place where they can't run. For example, with Nix you can set the binary to `"/home/you/.nix-profile/bin/claude"`.
 - `forceTwoHundredK` - array of model ids to pin to 200K context (bare id, no `[1m]` suffix). Use if pi-ai declares a model at 1M but Claude Code won't serve it on your plan.
 - `plan` - set to `"max"` on a Max (or Team Premium/Enterprise) plan to run Opus 4.6 with 1M context (default `"pro"`).
