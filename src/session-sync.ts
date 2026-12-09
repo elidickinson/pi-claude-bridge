@@ -44,12 +44,18 @@ export function copyRecording(recorded: Recording = { digests: [], uuids: [], cu
 	return { digests: [...recorded.digests], uuids: [...recorded.uuids], cuttable: [...recorded.cuttable] };
 }
 
-export function compareHistory(priors: string[], recorded: Recording): { commonPrefix: number; cutCount: number; equal: boolean } {
+export function compareHistory(priors: readonly PiMessage[], recorded: Recording): { commonPrefix: number; cutCount: number; equal: boolean } {
 	validateRecording(recorded);
+	const digests = digestMessages(priors);
 	let commonPrefix = 0;
-	while (commonPrefix < priors.length && priors[commonPrefix] === recorded.digests[commonPrefix]) commonPrefix++;
+	while (commonPrefix < digests.length && digests[commonPrefix] === recorded.digests[commonPrefix]) commonPrefix++;
+	// A saved recording can mark a thinking-only reply cuttable even though CC drops it on load.
 	let cutCount = commonPrefix;
-	while (cutCount && !recorded.cuttable[cutCount - 1]) cutCount--;
+	while (cutCount) {
+		const prior = priors[cutCount - 1];
+		if (recorded.cuttable[cutCount - 1] && (prior.role !== "assistant" || visibleReply(prior.content))) break;
+		cutCount--;
+	}
 	return { commonPrefix, cutCount, equal: commonPrefix === priors.length && commonPrefix === recorded.digests.length };
 }
 

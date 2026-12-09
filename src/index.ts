@@ -15,7 +15,7 @@ import { applyLongContext, buildModels, claudeCodeModelId, extraUsageByChoice, t
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
-import { digestMessage, digestMessages } from "./message-digests.js";
+import { digestMessage } from "./message-digests.js";
 import { compareHistory, copyRecording, importHistory, LiveRecording, visibleReply, type Recording, type SessionState } from "./session-sync.js";
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
@@ -615,7 +615,7 @@ function syncSharedSession(
 	const before = state;
 	const history = nonSystemMessages(messages);
 	const priors = history.slice(0, turnStart(history));
-	const compared = state ? compareHistory(digestMessages(priors), state) : { commonPrefix: 0, cutCount: 0, equal: false };
+	const compared = state ? compareHistory(priors, state) : { commonPrefix: 0, cutCount: 0, equal: false };
 	let missingFile = false;
 	if (state) {
 		try { statSync(getSessionPath(state.ccSessionId, state.cwd, process.env.CLAUDE_CONFIG_DIR)); }
@@ -631,18 +631,26 @@ function syncSharedSession(
 	const cwdChanged = Boolean(state && safeRealpath(state.cwd) !== safeRealpath(cwd));
 	const promptChanged = Boolean(state && state.promptDigest !== promptDigest);
 	if (promptChanged) debug(`sync: system prompt changed; importing pi history ${sessionTag(piSessionId)}`);
-	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
-		: cwdChanged ? 5
-		: compared.equal && !state.dirtyTail ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
 	const lastPrior = inlinePrompt === undefined ? undefined : [...priors].reverse().find((m) => m.role !== "assistant" || visibleReply(m.content));
 	const mayInline = lastPrior !== undefined && lastPrior.role !== "assistant";
+	// A stdin resume after a recorded hidden reply would replay CC's retry prompt.
+	let stdinAfterHiddenReply = false;
+	if (state && compared.equal && !mayInline) {
+		let recordedTail = priors.length - 1;
+		while (recordedTail >= 0 && state.uuids[recordedTail] === null) recordedTail--;
+		const priorTail = priors[recordedTail];
+		stdinAfterHiddenReply = priorTail?.role === "assistant" && !visibleReply(priorTail.content);
+	}
+	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
+		: cwdChanged ? 5
+		: compared.equal && !state.dirtyTail && !stdinAfterHiddenReply ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
 	// An inline prompt needs a fresh file: reuse may include a later CC reply,
 	// and a fork's resumeSessionAt suppresses interrupted-prompt resume (#274).
 	const writeInlinePrefix = mayInline && (row === 4 || row === 6);
 	if (writeInlinePrefix) row = compared.cutCount ? 7 : 5;
 	const reason = writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
 		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
-		: row === 4 ? "equal-digests" : state.dirtyTail && compared.equal ? "dirty-tail" : "history-difference";
+		: row === 4 ? "equal-digests" : compared.equal ? (state.dirtyTail ? "dirty-tail" : "stdin-after-hidden-reply") : "history-difference";
 	const decision = (path: string, after: string) => {
 		traceStrict("decision", {
 			callId: traceCallId, piSessionId: piSessionId ?? null, row, path, reason,
@@ -748,7 +756,8 @@ export const __test = {
 		askClaudeWarningShown = false;
 	},
 	resetRateLimitWarn() {
-		Object.assign(rateLimitWarn, { step: null, threshold: undefined, unplannedOverage: false });
+		rateLimitWarnings.clear();
+		warnedUnplannedOverage = false;
 	},
 	toBridgeContext,
 	isolatedStreamFn,
@@ -833,10 +842,9 @@ const activeQueryContexts = new Set<QueryContext>();
 // per module instance, which pi's per-session reruns of the factory below share.
 let askClaudeWarningShown = false;
 
-// Plan usage is per account, so its notices are deduped across queries and sessions:
-// the highest 5% utilization step and threshold warned about, and whether a request
-// was already reported as billed to Extra Usage with the plan limit not reached.
-const rateLimitWarn = { step: null as number | null, threshold: undefined as number | undefined, unplannedOverage: false };
+// Share notice dedupe across queries and sessions, but track each plan window separately.
+const rateLimitWarnings = new Map<string | undefined, { resetsAt?: number; step: number; threshold?: number }>();
+let warnedUnplannedOverage = false;
 
 /** Close every query a shutting-down pi session still holds, keeping its progress
  *  for a later resume. Scoped to that session: subagents run in the parent's
@@ -1567,7 +1575,7 @@ async function consumeQuery(
 			}
 		}
 		if (message.type === "rate_limit_event") {
-			const info = (message as any).rate_limit_info;
+			const info = message.rate_limit_info;
 			debug("consumeQuery: rate_limit_event", JSON.stringify(info).slice(0, 300));
 			if (info) queryCtx.heldRateLimit = info;
 			await reportHeldRateLimit(queryCtx, model);
@@ -1575,38 +1583,31 @@ async function consumeQuery(
 			// CC sets isUsingOverage only when a rejected plan window is served from Extra
 			// Usage; overageInUse alone means the request was billed there anyway.
 			if (info?.overageInUse === true && info.status !== "rejected" && info.isUsingOverage !== true
-				&& !extraUsageByChoice(model, longContextSettings) && !rateLimitWarn.unplannedOverage) {
-				rateLimitWarn.unplannedOverage = true;
+				&& !extraUsageByChoice(model, longContextSettings) && !warnedUnplannedOverage) {
+				warnedUnplannedOverage = true;
 				piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
 			}
 			if (info?.status === "rejected") {
 				// Held so the failure Claude Code sends next can be named as a rate limit.
 				queryCtx.rateLimitRejection = info;
-				// The "rate limit reached" notice below supersedes warnings; re-arm so the next
-				// window's warnings fire even if it opens straight into allowed_warning.
-				rateLimitWarn.step = null;
-				rateLimitWarn.threshold = undefined;
 				// resetsAt is Unix seconds, not milliseconds.
 				const resetsAt = info.resetsAt ? new Date(info.resetsAt * 1000).toLocaleTimeString() : undefined;
 				// isUsingOverage: the plan limit is hit but Extra Usage is serving (and billing) requests.
 				piUI?.notify(info.isUsingOverage
 					? `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — requests are now billed to Extra Usage${resetsAt ? ` until ${resetsAt}` : ""}`
 					: `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — resets at ${resetsAt ?? "unknown"}`, "warning");
-			} else if (info?.status === "allowed") {
-				// Back under the threshold (window reset) — re-arm the warning dedupe.
-				rateLimitWarn.step = null;
-				rateLimitWarn.threshold = undefined;
 			} else if (info?.status === "allowed_warning") {
-				// utilization is a fraction (0..1); allowed_warning fires once it crosses surpassedThreshold.
+				const { rateLimitType, resetsAt, surpassedThreshold: threshold } = info;
+				const previous = rateLimitWarnings.get(rateLimitType);
 				const percent = Math.round((info.utilization ?? 0) * 100);
-				// The SDK emits one event per request, so only re-notify when the level
-				// rises past a new 5% step or the threshold changes.
 				const step = Math.floor(percent / 5);
-				const rose = rateLimitWarn.step === null || step > rateLimitWarn.step;
-				if (rose || info.surpassedThreshold !== rateLimitWarn.threshold) {
-					rateLimitWarn.step = step;
-					rateLimitWarn.threshold = info.surpassedThreshold;
-					piUI?.notify(`Claude rate limit warning: ${percent}% used (${info.rateLimitType ?? ""})`, "warning");
+				// A warning can omit its reset time; keep the last known time for that limit.
+				const rolledOver = resetsAt !== undefined && previous?.resetsAt !== undefined && resetsAt !== previous.resetsAt;
+				if (!previous || rolledOver || step > previous.step || threshold !== previous.threshold) {
+					rateLimitWarnings.set(rateLimitType, { resetsAt: resetsAt ?? previous?.resetsAt, step, threshold });
+					piUI?.notify(`Claude rate limit warning: ${percent}% used (${rateLimitType ?? ""})`, "warning");
+				} else {
+					previous.resetsAt ??= resetsAt;
 				}
 			}
 			continue;

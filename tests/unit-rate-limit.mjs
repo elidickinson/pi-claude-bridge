@@ -160,6 +160,32 @@ describe("consumeQuery forwarding rate_limit_event", () => {
 		assert.deepEqual(notices, ["Claude rate limit warning: 80% used (five_hour)", "Claude rate limit warning: 86% used (five_hour)"]);
 	});
 
+	it("dedupes each limit independently and warns again after its reset", async () => {
+		const event = (rate_limit_info) => ({ type: "rate_limit_event", rate_limit_info });
+		const warning = (rateLimitType, utilization, resetsAt) => event({ status: "allowed_warning", rateLimitType, utilization, resetsAt, surpassedThreshold: 0.75 });
+		const weeklyReset = 1791925800;
+		const fiveHour = warning("five_hour", 0.88, 1791580200);
+		const notices = [];
+		__test.setPiUI({ notify: (message) => notices.push(message) });
+		try {
+			await replay([fiveHour, warning("seven_day", 0.85, weeklyReset), fiveHour], () => {});
+			await replay([
+				event({ status: "allowed", rateLimitType: "five_hour" }),
+				warning("seven_day", 0.86),
+				warning("seven_day", 0.86, weeklyReset),
+				warning("seven_day", 0.80, weeklyReset + 7 * 86400),
+			], () => {});
+		} finally {
+			__test.setPiUI(null);
+		}
+
+		assert.deepEqual(notices, [
+			"Claude rate limit warning: 88% used (five_hour)",
+			"Claude rate limit warning: 85% used (seven_day)",
+			"Claude rate limit warning: 80% used (seven_day)",
+		]);
+	});
+
 	it("keeps the parent session's UI across a headless subagent session_start", async () => {
 		const starts = [];
 		mod.default({

@@ -219,7 +219,7 @@ it("overlapping identical user registrations cover one slot in either ack order,
 		live.acknowledge(order[1]);
 		live.acknowledge(order[0]);
 		assert.deepEqual(live.recorded, { digests: digestMessages(messages), uuids: ["p", order[0]], cuttable: [true, false] });
-		assert.equal(compareHistory(digestMessages(messages), live.recorded).cutCount, 1, "the cut backs up before the copied run");
+		assert.equal(compareHistory(messages, live.recorded).cutCount, 1, "the cut backs up before the copied run");
 		assert.equal(live.hasGaps, true, "CC holds a second copy no slot represents");
 		live.assistant(digestMessage(user("later")), [], "later");
 		assert.equal(live.recorded.digests.length, 2, "no later slot is covered past the duplicate");
@@ -244,7 +244,7 @@ it("an old receipt never records changed content registered later at its index",
 	live.users(changed, 0, "b", false);
 	live.acknowledge("a");
 	assert.deepEqual(live.recorded.digests, digestMessages(old));
-	assert.equal(compareHistory(digestMessages(changed), live.recorded).commonPrefix, 0);
+	assert.equal(compareHistory(changed, live.recorded).commonPrefix, 0);
 	const reverse = new LiveRecording();
 	reverse.users(old, 0, "a", false);
 	reverse.users(changed, 0, "b", false);

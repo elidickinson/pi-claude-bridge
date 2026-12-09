@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { createSession } from "cc-session-io";
 import { digestMessages } from "../src/message-digests.js";
+import { saveSessionState } from "../src/session-store.js";
 import { stateFor } from "./lib/session-state.mjs";
 const mod = await import("../src/index.js");
 const { __test } = mod;
@@ -185,18 +186,29 @@ it("Claude Code's reserved transcript markers reach the API through stdin", asyn
 });
 
 // Claude Code drops a reply with no visible output when it loads the session.
-for (const restart of [true, false]) it(`a turn after a thinking-only reply resumes cleanly ${restart ? "after a restart" : "in the same process"}`, { timeout: 30_000 }, async () => {
+for (const { name, restart = true, legacy, prompt = "try again" } of [
+	{ name: "after a restart" },
+	{ name: "in the same process with an inline prompt", restart: false },
+	{ name: "in the same process with a stdin prompt", restart: false, prompt: "/try again" },
+	{ name: "from v0.13.2 state with an inline prompt", legacy: true },
+	{ name: "from v0.13.2 state with a stdin prompt", legacy: true, prompt: "/try again" },
+]) it(`a turn after a thinking-only reply resumes cleanly ${name}`, { timeout: 30_000 }, async () => {
 	__test.resetSharedSession();
 	const first = user("think silently");
 	thinkingOnlyReplies = 2; // Claude Code retries a reply with no visible output once
 	const silent = await turn([first], AbortSignal.timeout(10_000), []);
 	assert.ok(silent.content.length && silent.content.every((b) => b.type === "thinking"));
+	if (legacy) {
+		const state = __test.getSharedSession("pi-native");
+		// v0.13.2 saved the thinking-only reply as a valid cut point.
+		saveSessionState("pi-native", { ...state, cuttable: [true, true] });
+	}
 	if (restart) __test.forgetSessionMemory();
 	const before = requests.length;
-	await turn([first, silent, user("try again")], AbortSignal.timeout(10_000));
+	await turn([first, silent, user(prompt)], AbortSignal.timeout(10_000));
 	assert.equal(requests.length, before + 1);
 	const request = requests.at(-1);
-	for (const prompt of ["think silently", "try again"]) assert.equal(request.split(prompt).length, 2, `"${prompt}" is sent once`);
+	for (const text of [first.content, prompt]) assert.equal(request.split(text).length, 2, `"${text}" is sent once`);
 	for (const text of ["pondering silently", "no visible output", "No response requested.", "incompatible content omitted"]) assert.ok(!request.includes(text), text);
 });
 
