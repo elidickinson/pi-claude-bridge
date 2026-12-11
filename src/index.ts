@@ -29,7 +29,7 @@ import { updateUsage, type SdkUsage } from "./usage.js";
 import { rateLimitResponse } from "./rate-limit.js";
 import { BRIDGE_VERSION, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId, traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict } from "./cache-trace.js";
 import { DEBUG, debug, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
-import { bundledClaudeExecutable, CC_CHILD_ENV, ccChildEnv, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText } from "./cc-child.js";
+import { bundledClaudeExecutable, CC_CHILD_ENV, ccChildEnv, ccConfigDir, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText } from "./cc-child.js";
 
 /** Unconditional diagnostic dump — for "should never happen" paths. Creates pi's agent
  *  dir itself: callers run inside streamSimple, where a missing dir must not throw. */
@@ -610,6 +610,7 @@ function syncSharedSession(
 	traceCallId: string | undefined,
 	promptDigest: string,
 	inlinePrompt?: string | PromptBlock[],
+	claudeDir: string = ccConfigDir(),
 ): SyncResult {
 	let state = sessionStateFor(piSessionId);
 	const before = state;
@@ -618,11 +619,11 @@ function syncSharedSession(
 	const compared = state ? compareHistory(priors, state) : { commonPrefix: 0, cutCount: 0, equal: false };
 	let missingFile = false;
 	if (state) {
-		try { statSync(getSessionPath(state.ccSessionId, state.cwd, process.env.CLAUDE_CONFIG_DIR)); }
+		try { statSync(getSessionPath(state.ccSessionId, state.cwd, claudeDir)); }
 		catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 			missingFile = true;
-			debug(`sync: missing transcript ${state.ccSessionId} in recorded cwd=${state.cwd}; importing pi history`);
+			debug(`sync: missing transcript ${state.ccSessionId} in recorded cwd=${state.cwd} under ${claudeDir}; importing pi history`);
 			setSessionStateFor(piSessionId!, null);
 			deleteSessionState(piSessionId!);
 			state = null;
@@ -665,13 +666,13 @@ function syncSharedSession(
 		return { sessionId: state!.ccSessionId, targetSessionId: state!.ccSessionId, created: false, recorded: copyRecording(state!), state };
 	}
 	if (state) traceSnapshot({ callId: traceCallId, ccSession: state.ccSessionId, cwd: state.cwd, reason: "rebuild-rotate", writer: "no-known-writer" }, true);
-	const session = createSession({ projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR, model: modelId });
+	const session = createSession({ projectPath: cwd, claudeDir, model: modelId });
 	const targetSessionId = session.sessionId;
 	let recorded: Recording;
 	let prefix: ReturnType<typeof readTranscript> = [];
 	let parentUuid: string | undefined;
 	if (row === 6 || row === 7) {
-		const transcript = readTranscript(state!);
+		const transcript = readTranscript(state!, claudeDir);
 		const cut = resolveRecordingCut(transcript, state!, compared.cutCount);
 		recorded = prefixRecording(state!, compared.cutCount);
 		if (row === 6) {
@@ -687,7 +688,7 @@ function syncSharedSession(
 	} else {
 		// Nothing is kept, but the old transcript's @file expansions and tool results
 		// still belong to messages pi kept unchanged.
-		const transcript = state ? readTranscript(state) : [];
+		const transcript = state ? readTranscript(state, claudeDir) : [];
 		recorded = importHistory(session, priors, customToolNameToSdk, collectCarriedAttachments(transcript), recordedToolResults(transcript, state?.digests ?? [], priors));
 	}
 	// History repair can move results ahead of a steer or drop an unmatched
@@ -772,6 +773,7 @@ export const __test = {
 	drainForAbort,
 	CC_CHILD_ENV,
 	ccChildEnv,
+	ccConfigDir,
 	buildMcpServers,
 };
 
@@ -1959,6 +1961,10 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	claimCurrentPiStream(stream, "fresh-query", queryCtx, options);
 	activeQueryContexts.add(queryCtx);
 	let createdBeforeLaunch: { id: string; cwd: string } | undefined;
+	// Session files live under the request's own config dir, so a provider env can pick
+	// the Claude Code account per call. A session from another dir reads as missing
+	// and is re-imported there.
+	const claudeDir = ccConfigDir(options?.env);
 	void (async () => {
 		await waitForSessionWriter(sessionStateFor(queryCtx.piSessionId)?.ccSessionId, options?.signal);
 		if (queryCtx.discarded) return;
@@ -1991,7 +1997,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// alternate binary keeps the stdin path; it may not support this contract.
 		const prompt = promptBlocks ?? promptText;
 		const inlinePrompt = !claudeExecutable && prompt && canResumeInline(prompt) ? prompt : undefined;
-		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, inlinePrompt);
+		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, inlinePrompt, claudeDir);
 		if (syncResult.created) createdBeforeLaunch = { id: syncResult.targetSessionId, cwd };
 		// This query starts from the history pi has now: consume this session's
 		// armed rewrite — a sibling pi session's stays armed for its own queries.
@@ -2297,13 +2303,13 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				stopWriting();
 				try { await persistRecording(); }
 				finally {
-					if (syncResult.created && !recording.hasProgress) deleteSession(syncResult.targetSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
+					if (syncResult.created && !recording.hasProgress) deleteSession(syncResult.targetSessionId, cwd, claudeDir);
 					releaseWriter();
 				}
 			});
 
 	})().catch((error) => {
-		if (createdBeforeLaunch) deleteSession(createdBeforeLaunch.id, createdBeforeLaunch.cwd, process.env.CLAUDE_CONFIG_DIR);
+		if (createdBeforeLaunch) deleteSession(createdBeforeLaunch.id, createdBeforeLaunch.cwd, claudeDir);
 		queryCtx.promptStream?.fail(error instanceof Error ? error : new Error(errorMessage(error)));
 		queryCtx.promptStream = null;
 		if (queryCtx.discarded) return;

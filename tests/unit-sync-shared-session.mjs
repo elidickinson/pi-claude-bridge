@@ -40,6 +40,17 @@ function seed(messages, extra = {}) {
 }
 
 describe("digest session decisions", () => {
+	it("follows the request's config dir: resumes in the same one, re-imports into another", () => {
+		const priors = [user("hi"), say("hello")];
+		const { session } = seed(priors);
+		const same = __test.syncSharedSession([...priors, user("next")], cwd, new Map(), "sonnet", "pi", undefined, "", undefined, join(root, "cc"));
+		assert.equal(same.sessionId, session.sessionId);
+		const other = join(root, "cc-other");
+		const moved = __test.syncSharedSession([...priors, user("next")], cwd, new Map(), "sonnet", "pi", undefined, "", undefined, other);
+		assert.notEqual(moved.sessionId, session.sessionId, "never resumes a session the other account wrote");
+		assert.ok(existsSync(getSessionPath(moved.targetSessionId, cwd, other)), "the import is written under the request's dir");
+		assert.ok(!existsSync(getSessionPath(moved.targetSessionId, cwd, join(root, "cc"))));
+	});
 	it("starts without a resume or state when only system state precedes the first prompt", () => {
 		const synced = sync([{ role: "system", content: "system" }, user("hello")]);
 		assert.equal(synced.sessionId, null);
