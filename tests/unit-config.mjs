@@ -32,6 +32,11 @@ describe("claudeCodeSettings", () => {
 	it("allows auto-memory to be enabled", () => {
 		assert.deepEqual(claudeCodeSettings({ autoMemoryEnabled: true }), { autoMemoryEnabled: true });
 	});
+
+	it("passes disableAllHooks only when it is true", () => {
+		assert.deepEqual(claudeCodeSettings({ disableAllHooks: true }), { autoMemoryEnabled: false, disableAllHooks: true });
+		assert.deepEqual(claudeCodeSettings({ disableAllHooks: false }), { autoMemoryEnabled: false });
+	});
 });
 
 describe("loadConfig", () => {
