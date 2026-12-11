@@ -84,7 +84,7 @@ Claude Code inherits pi's environment. To set variables only for bridge requests
 - An empty value removes the variable.
 - Extensions calling a bridge model can pass `env` per request the same way.
 
-`CLAUDE_CONFIG_DIR`, `HOME` and `USERPROFILE` can't be set there (the turn fails), since the bridge reads Claude Code's session files through pi's own values.
+`CLAUDE_CONFIG_DIR` can be set there to pick a Claude Code account; the bridge keeps that request's sessions under it. `HOME` and `USERPROFILE` can't be set (the turn fails), since the bridge reads Claude Code's session files through pi's own values.
 
 This example sends bridge requests through a proxy and keeps an exported gateway (issue #107) away from Claude Code, so it uses your Claude login:
 
