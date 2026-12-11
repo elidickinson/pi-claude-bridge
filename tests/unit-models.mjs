@@ -7,7 +7,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { applyLongContext, buildModels, extraUsageByChoice, resolveClaudeCodeRuntimeModel } from "../src/models.js";
-import { getModels } from "@earendil-works/pi-ai/compat";
+import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 
 const PRO = { plan: "pro", longContextExtraUsage: false };
 const MAX = { plan: "max", longContextExtraUsage: false };
@@ -30,7 +30,7 @@ const find = (models, id) => models.find((m) => m.id === id);
 
 describe("MODELS projection", () => {
 	it("driven by pi-ai's real anthropic catalog, minus dated snapshot aliases", () => {
-		const models = buildModels(getModels("anthropic"));
+		const models = buildModels(getBuiltinModels("anthropic"));
 		for (const m of models) {
 			assert.doesNotMatch(m.id, /-20\d{6}$/, "no dated snapshot ids in the picker");
 			assert.equal(m.baseUrl, undefined);
@@ -88,7 +88,7 @@ describe("MODELS projection", () => {
 	});
 
 	it("real pi-ai catalog gains Mythos at 1M", () => {
-		const models = buildModels(getModels("anthropic"));
+		const models = buildModels(getBuiltinModels("anthropic"));
 		for (const id of ["claude-mythos-5-2", "claude-mythos-5-1"]) {
 			assert.ok(find(models, id), `${id} present`);
 			assert.deepEqual(resolveClaudeCodeRuntimeModel({ id }, PRO), { cliModelId: `${id}[1m]`, contextWindow: 1000000 });
@@ -151,7 +151,7 @@ describe("Claude Code runtime policy", () => {
 });
 
 describe("applyLongContext", () => {
-	const models = buildModels(getModels("anthropic"));
+	const models = buildModels(getBuiltinModels("anthropic"));
 
 	it("registers 1M for measured-1M models", () => {
 		const registered = applyLongContext(models, PRO);
