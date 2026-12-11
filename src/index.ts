@@ -24,6 +24,7 @@ import { claudeCodeSettings, globalConfigPath, loadConfig, type Config } from ".
 import { collectCarriedAttachments } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
+import { canCarryInstructions, currentInstructions, instructionsReminder, withReminder } from "./instructions.js";
 import { forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, summarySessionFor } from "./session-cwd.js";
 import { updateUsage, type SdkUsage } from "./usage.js";
 import { rateLimitResponse } from "./rate-limit.js";
@@ -518,6 +519,9 @@ interface SyncResult {
 	 *  Code's interrupted-prompt resume, when priors ended at a user/tool_result record. */
 	inlinePromptUuid?: string;
 	recorded: Recording;
+	/** The prompt change was carried into the kept session (#310): the query must use the
+	 *  session's recorded prompt and send the reminder with its prompt. */
+	carried: boolean;
 	/** Identity token, retained until progress/completion commits this query. */
 	state: SessionState | null;
 }
@@ -610,6 +614,8 @@ function syncSharedSession(
 	traceCallId: string | undefined,
 	promptDigest: string,
 	inlinePrompt?: string | PromptBlock[],
+	/** The prompt changed but may be carried into a kept session (#310); `reminder` goes with the prompt. */
+	carry?: { reminder?: string },
 ): SyncResult {
 	let state = sessionStateFor(piSessionId);
 	const before = state;
@@ -629,7 +635,8 @@ function syncSharedSession(
 		}
 	}
 	const cwdChanged = Boolean(state && safeRealpath(state.cwd) !== safeRealpath(cwd));
-	const promptChanged = Boolean(state && state.promptDigest !== promptDigest);
+	const promptDiffers = Boolean(state && state.promptDigest !== promptDigest);
+	const promptChanged = promptDiffers && !carry;
 	if (promptChanged) debug(`sync: system prompt changed; importing pi history ${sessionTag(piSessionId)}`);
 	const lastPrior = inlinePrompt === undefined ? undefined : [...priors].reverse().find((m) => m.role !== "assistant" || visibleReply(m.content));
 	const mayInline = lastPrior !== undefined && lastPrior.role !== "assistant";
@@ -648,6 +655,9 @@ function syncSharedSession(
 	// and a fork's resumeSessionAt suppresses interrupted-prompt resume (#274).
 	const writeInlinePrefix = mayInline && (row === 4 || row === 6);
 	if (writeInlinePrefix) row = compared.cutCount ? 7 : 5;
+	// Carry only into a session whose records are kept; a full import takes the new prompt instead.
+	const carried = promptDiffers && Boolean(carry) && (row === 4 || row === 6 || row === 7);
+	const promptForFile = carried && carry?.reminder && inlinePrompt !== undefined ? withReminder(inlinePrompt, carry.reminder) as PromptBlock[] : inlinePrompt;
 	const reason = writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
 		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
 		: row === 4 ? "equal-digests" : compared.equal ? (state.dirtyTail ? "dirty-tail" : "stdin-after-hidden-reply") : "history-difference";
@@ -656,13 +666,13 @@ function syncSharedSession(
 			callId: traceCallId, piSessionId: piSessionId ?? null, row, path, reason,
 			commonPrefix: compared.commonPrefix, cutCount: compared.cutCount,
 			ccSessionBefore: before?.ccSessionId ?? null, ccSessionAfter: after, priors: priors.length,
-			dirtyTail: Boolean(state?.dirtyTail), missingFile, cwdChanged, cwd, mirrorCwd: before?.cwd ?? null,
+			dirtyTail: Boolean(state?.dirtyTail), missingFile, cwdChanged, cwd, mirrorCwd: before?.cwd ?? null, carried,
 		});
 		debug(`syncResult: path=${path} sessionId=${after} from=${before?.ccSessionId ?? "none"} priors=${priors.length} commonPrefix=${compared.commonPrefix} cutCount=${compared.cutCount} row=${row} ${sessionTag(piSessionId)}`);
 	};
 	if (row === 4) {
 		decision("reuse", state!.ccSessionId);
-		return { sessionId: state!.ccSessionId, targetSessionId: state!.ccSessionId, created: false, recorded: copyRecording(state!), state };
+		return { sessionId: state!.ccSessionId, targetSessionId: state!.ccSessionId, created: false, recorded: copyRecording(state!), carried, state };
 	}
 	if (state) traceSnapshot({ callId: traceCallId, ccSession: state.ccSessionId, cwd: state.cwd, reason: "rebuild-rotate", writer: "no-known-writer" }, true);
 	const session = createSession({ projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR, model: modelId });
@@ -676,7 +686,7 @@ function syncSharedSession(
 		recorded = prefixRecording(state!, compared.cutCount);
 		if (row === 6) {
 			decision("fork", targetSessionId);
-			return { sessionId: state!.ccSessionId, targetSessionId, created: true, forkAt: cut.uuid, recorded, state };
+			return { sessionId: state!.ccSessionId, targetSessionId, created: true, forkAt: cut.uuid, recorded, carried, state };
 		}
 		const rest = priors.slice(compared.cutCount);
 		const replaced = transcript.slice(cut.index + 1);
@@ -695,7 +705,7 @@ function syncSharedSession(
 	let inlinePromptUuid: string | undefined;
 	if (mayInline) {
 		const tail = [...prefix, ...session.records].reverse().find((r) => r.type === "user" || (r.type === "assistant" && visibleReply((r as AssistantRecord).message.content)));
-		if (tail?.type === "user") inlinePromptUuid = session.addUserMessage(inlinePrompt);
+		if (tail?.type === "user") inlinePromptUuid = session.addUserMessage(promptForFile!);
 	}
 	if (!parentUuid) session.save();
 	const records = parentUuid ? savePrefixSession(session, prefix, parentUuid) : session.records.length;
@@ -703,7 +713,7 @@ function syncSharedSession(
 	decision(row === 7 ? "prefix-write" : records ? "rebuild" : "clean-start", targetSessionId);
 	traceEvent("rebuild-written", { callId: traceCallId, piSessionId: piSessionId ?? null, ccSessionAfter: targetSessionId, records });
 	debugSessionPaths(targetSessionId.slice(0, 8), cwd, session.jsonlPath);
-	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, ...(inlinePromptUuid ? { inlinePromptUuid } : {}), recorded, state };
+	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, ...(inlinePromptUuid ? { inlinePromptUuid } : {}), recorded, carried, state };
 }
 
 // The SDK's query(), or a test double (see setQuery).
@@ -1991,7 +2001,21 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// alternate binary keeps the stdin path; it may not support this contract.
 		const prompt = promptBlocks ?? promptText;
 		const inlinePrompt = !claudeExecutable && prompt && canResumeInline(prompt) ? prompt : undefined;
-		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, inlinePrompt);
+		// #310: a prompt change the kept session can absorb is carried as a reminder, not imported.
+		const preset = providerSettings.systemPromptPreset || null;
+		const instructionsNow = currentInstructions(sourceContext.messages, systemPromptText ?? "", preset);
+		const storedState = sessionStateFor(piSessionId);
+		const storedInstructions = storedState?.instructions;
+		const carry = canCarryInstructions(storedInstructions, instructionsNow, providerSettings.appendChangedInstructions === true)
+			&& (prompt ? canResumeInline(prompt) : true)
+			? { reminder: instructionsReminder(storedInstructions.sections, instructionsNow.sections) }
+			: undefined;
+		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, inlinePrompt, carry);
+		const carried = syncResult.carried && storedInstructions !== undefined;
+		const sessionPrompt = carried ? storedInstructions!.text : systemPromptText;
+		const sessionPromptDigest = carried ? storedState!.promptDigest : promptDigest;
+		const sessionInstructions = carried ? { ...storedInstructions!, sections: instructionsNow.sections } : instructionsNow;
+		if (carried) debug(`sync: carried changed instructions into the kept session (${carry?.reminder?.length ?? 0} chars) ${sessionTag(piSessionId)}`);
 		if (syncResult.created) createdBeforeLaunch = { id: syncResult.targetSessionId, cwd };
 		// This query starts from the history pi has now: consume this session's
 		// armed rewrite — a sibling pi session's stays armed for its own queries.
@@ -2032,7 +2056,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		recording.users(context.messages, turnStart(context.messages), promptUuid, false, false);
 		queryCtx.turnOpener = promptUuid;
 		if (!inlinePromptUuid) {
-			void promptStream.push({ ...userMessage(promptBlocks ?? [{ type: "text", text: promptText }]), uuid: stdinPromptUuid })
+			const opening: PromptBlock[] = promptBlocks ?? [{ type: "text", text: promptText }];
+			void promptStream.push({ ...userMessage(carried && carry?.reminder ? withReminder(opening, carry.reminder) as PromptBlock[] : opening), uuid: stdinPromptUuid })
 				.catch((error) => debug(`provider: initial prompt push rejected:`, error));
 		}
 		queryCtx.promptStream = promptStream;
@@ -2115,8 +2140,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				outputStyle: "default",
 			},
 			systemPrompt: providerSettings.systemPromptPreset
-				? { type: "preset", preset: providerSettings.systemPromptPreset, append: systemPromptText ?? undefined }
-				: systemPromptText ?? undefined,
+				? { type: "preset", preset: providerSettings.systemPromptPreset, append: sessionPrompt ?? undefined }
+				: sessionPrompt ?? undefined,
 			model: cliModel,
 			strictMcpConfig: strictMcpConfigEnabled,
 			extraArgs,
@@ -2168,8 +2193,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			// Costs the next turn a prefix-write; diag/audit-cache.mjs fails on it.
 			if (!dirty && (recording.hasGaps || (syncResult.created && !recording.hasProgress))) debug(`recording: clean end left messages unrecorded ${sessionTag(piSessionId)}`);
 			if (piSessionId == null || sessionStateFor(piSessionId) !== expectedState || (syncResult.created && !recording.hasProgress)) return;
-			const state: SessionState = { ...copyRecording(recording.recorded), ccSessionId: syncResult.targetSessionId, cwd, model: cliModel, promptDigest,
-				dirtyTail: dirty || queryCtx.historyStale || recording.hasGaps };
+			const state: SessionState = { ...copyRecording(recording.recorded), ccSessionId: syncResult.targetSessionId, cwd, model: cliModel, promptDigest: sessionPromptDigest,
+				instructions: sessionInstructions, dirtyTail: dirty || queryCtx.historyStale || recording.hasGaps };
 			setSessionStateFor(piSessionId, state);
 			expectedState = unsaved = state;
 			traceEvent("session-recorded", { queryId: traceQueryId, piSessionId, ...state });

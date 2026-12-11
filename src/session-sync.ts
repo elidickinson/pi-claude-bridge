@@ -5,6 +5,7 @@ import { repairWithOrigin, type Session, type ContentBlock, type ToolResultBlock
 import { convertPiMessages } from "./convert.js";
 import { digestMessage, digestMessages } from "./message-digests.js";
 import { placeCarriedAttachments, type CarriedAttachment } from "./attachments.js";
+import type { StoredInstructions } from "./instructions.js";
 
 export interface Recording {
 	digests: string[];
@@ -19,6 +20,9 @@ export interface SessionState extends Recording {
 	/** Digest of the system prompt append CC recorded for this session, which it
 	 *  replays on every resume until a full import. */
 	promptDigest: string;
+	/** What the session holds of pi's instructions, for carrying changes without an import (#310).
+	 *  Absent in states saved before it existed: their first prompt change takes a full import. */
+	instructions?: StoredInstructions;
 	dirtyTail: boolean;
 }
 

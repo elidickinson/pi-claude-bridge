@@ -71,6 +71,7 @@ Create `~/.pi/agent/claude-bridge.json`
 - `forceTwoHundredK` - array of model ids to pin to 200K context (bare id, no `[1m]` suffix). Use if pi-ai declares a model at 1M but Claude Code won't serve it on your plan.
 - `plan` - set to `"max"` on a Max (or Team Premium/Enterprise) plan to run Opus 4.6 with 1M context (default `"pro"`).
 - `longContextExtraUsage` - set to `true` to run Opus 4.6 (on Pro) and Sonnet 4.6 with 1M context, billed through Extra Usage.
+- `appendChangedInstructions` - set to `true` to keep the Claude Code session when only pi's prompt sections change, passing the changed sections with the next prompt as a `<system-reminder>` instead of importing the conversation again (default `false`). See [Changed instructions cost a cache miss](#changed-instructions-cost-a-cache-miss).
 
 ### Model overrides
 
@@ -180,6 +181,8 @@ Native records before the matching point keep their attachments. A rewritten suf
 ### Changed instructions cost a cache miss (#310)
 
 When project context (AGENTS.md/CLAUDE.md), skills, or extension-written instructions change (for example, after an edit and `/reload`), the next turn imports the conversation into a new Claude Code session so the model sees them. That turn re-sends the conversation uncached and drops earlier thinking. An extension that rewrites its system prompt section every turn pays this on every turn. Because the bridge digests pi's whole prompt, a tool-set or rules change that pi renders into it (such as toggling plan mode) triggers the same full import.
+
+With `appendChangedInstructions` on, a change to prompt sections alone keeps the session: the model keeps the prompt it started with and gets the changed sections, as pi itself appends them, in a `<system-reminder>` ahead of the next prompt. A changed tool set, model or preset still takes a full import, as does any rewrite of the conversation (compaction, `/tree`). The model then sees both the old and the new text of a changed section, with an instruction to follow the new one.
 
 ### Extensions that add a message to every request
 

@@ -53,6 +53,17 @@ describe("session state persistence", () => {
 		assert.equal(statSync(file).mode & 0o777, 0o600);
 	});
 
+	it("round-trips recorded instructions and drops a malformed record instead of failing (#310)", () => {
+		const instructions = { text: "prompt", sections: { skills: "<skills>a</skills>" }, toolsDigest: "t", preset: null };
+		saveSessionState("session-i", { ...state, instructions });
+		assert.deepEqual(loadSessionState("session-i", assert.fail), { ...state, instructions, dirtyTail: true });
+		const dir = join(agentDir, "claude-bridge", "sessions");
+		const file = readdirSync(dir).map((name) => join(dir, name)).find((path) => readFileSync(path, "utf8").includes("<skills>"));
+		const stored = JSON.parse(readFileSync(file, "utf8"));
+		writeFileSync(file, JSON.stringify({ ...stored, instructions: { ...instructions, sections: { skills: 1 } } }));
+		assert.deepEqual(loadSessionState("session-i", assert.fail), { ...state, dirtyTail: true });
+	});
+
 	it("accepts intentional null-uuid omissions and returns null for a missing file", () => {
 		assert.equal(loadSessionState("missing", assert.fail), null);
 		saveSessionState("omission", { ...state, uuids: [null, "u2"], cuttable: [false, true] });
