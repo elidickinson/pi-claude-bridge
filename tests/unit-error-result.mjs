@@ -203,9 +203,18 @@ describe("error results", () => {
 	// errorMessage, and logged nothing at all.
 	it("records a failure that arrives after the turn ended on a tool call", async () => {
 		const c = makeCtx();
-		c.currentPiStream = null; // what the tool boundary leaves behind
+		const stream = c.currentPiStream;
+		await consume(c, [
+			{ type: "assistant", message: { content: [
+				{ type: "tool_use", id: "toolu_a", name: "mcp__custom-tools__bash", input: { command: "ls" } },
+			] } },
+			errorResult,
+		]);
 
-		await consume(c, [errorResult]);
+		const done = stream.events.at(-2);
+		assert.strictEqual(done.reason, "toolUse");
+		assert.strictEqual(done.message.stopReason, "toolUse");
+		assert.strictEqual(done.message.errorMessage, undefined);
 
 		assert.strictEqual(c.turnOutput.stopReason, "error");
 		assert.strictEqual(c.turnOutput.errorMessage, errorResult.result);

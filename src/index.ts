@@ -1218,6 +1218,10 @@ function finalizeCurrentStream(c: QueryContext, stopReason?: string): void {
 	const stream = c.currentPiStream;
 	if (c.turnOutput.stopReason === "error") {
 		stream!.push({ type: "error", reason: "error", error: c.turnOutput });
+	} else if (stopReason === "toolUse" && c.turnSawToolCall) {
+		c.turnOutput.stopReason = "toolUse";
+		// A later abort or SDK error can still change the query's stop reason after pi stores this call.
+		stream.push({ type: "done", reason: "toolUse", message: { ...c.turnOutput } });
 	} else {
 		const reason = stopReason === "length" ? "length" : "stop";
 		stream!.push({ type: "done", reason, message: c.turnOutput });
@@ -1337,12 +1341,7 @@ function processStreamEvent(
 		// assistant message for this turn, but currentPiStream=null causes
 		// consumeQuery to skip it. The MCP handler blocks the generator until
 		// pi delivers the tool result via the next streamSimple call.
-		c.turnOutput.stopReason = "toolUse";
-		const stream = c.currentPiStream;
-		stream!.push({ type: "done", reason: "toolUse", message: c.turnOutput });
-		markStreamComplete(stream);
-		stream!.end();
-		c.currentPiStream = null;
+		finalizeCurrentStream(c, "toolUse");
 
 		// Cursor is updated by the next streamSimple call (tool result delivery path)
 		// which sets cursor = context.messages.length with the post-tool-result context.
@@ -1509,14 +1508,7 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 	if (assistantMsg.usage && c.turnOutput) recordUsage(c.turnOutput, assistantMsg.usage, model);
 
 	// End the stream on tool_use, same as processStreamEvent's message_stop handler.
-	if (c.turnSawToolCall && c.currentPiStream && c.turnOutput) {
-		c.turnOutput.stopReason = "toolUse";
-		const stream = c.currentPiStream;
-		stream.push({ type: "done", reason: "toolUse", message: c.turnOutput });
-		markStreamComplete(stream);
-		stream.end();
-		c.currentPiStream = null;
-	}
+	if (c.turnSawToolCall) finalizeCurrentStream(c, "toolUse");
 }
 
 /** Background consumer: iterates the SDK generator, pushing events to currentPiStream.

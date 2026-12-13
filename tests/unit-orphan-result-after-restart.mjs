@@ -156,18 +156,20 @@ describe("tool result with no parked query", () => {
 
 	it("a parked query that fails resumes on pi's retry, even after an earlier abort (#192)", async () => {
 		const controller = new AbortController();
+		const tools = [{ name: "read", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }];
 		scripts.push({ label: "aborted", steps: [init("cc-old"), ...toolUse("toolu_8"), (killed) => killed] });
-		const first = streamSimple(model, { messages: [user("read a")], tools: [] }, { sessionId: "pi-failed", signal: controller.signal });
-		await settle();
+		const first = await streamSimple(model, { messages: [user("read a")], tools }, { sessionId: "pi-failed", signal: controller.signal }).result();
+		assert.equal(first.stopReason, "toolUse");
 		controller.abort();
-		await first.result();
+		await new Promise(setImmediate);
+		assert.equal(first.stopReason, "toolUse", "aborting the query must not invalidate the tool call in pi's history");
+		assert.equal(first.errorMessage, undefined);
 
 		// The query parks on a tool call, then fails (a quota error) once its result arrives.
 		let fail;
 		const failure = new Promise((r) => { fail = r; });
 		scripts.push({ label: "failing", steps: [init("cc-failing"), ...toolUse("toolu_9"), async () => { await failure; throw new Error("rate limit (five_hour)"); }] });
 		const ask = user("read b");
-		const tools = [{ name: "read", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }];
 		const parked = await streamSimple(model, { messages: [ask], tools }, { sessionId: "pi-failed", signal: new AbortController().signal }).result();
 		assert.equal(parked.stopReason, "toolUse");
 		const history = [ask, parked, toolResult("toolu_9")];
