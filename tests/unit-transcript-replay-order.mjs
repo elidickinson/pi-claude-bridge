@@ -2,7 +2,7 @@
 //
 // The bridge's prompt-capture registry records ctx.getSystemPrompt(), which pi renders
 // from the canonical section builder (preamble, tools, rules, docs, addendum,
-// project_context, skills, cwd, then customs). The transcript replays section patches
+// project_context, skills, model, cwd, then customs). The transcript replays section patches
 // in Map order, where a deleted-then-re-added section (skills vanishes while `read` and
 // `bash` are both disabled, then returns) or a mid-session first appearance (skills
 // becomes loadable) lands at the tail instead of its canonical slot. Re-emitting in
@@ -76,6 +76,11 @@ describe("toBridgeContext section replay order", () => {
 		// Canonical order puts skills before cwd. Byte-equality with the canonical render is
 		// what lets the prompt-capture exact-key lookup match.
 		assert.equal(replayedSystemPrompt(SKILLS_REORDERED), ["P", "T", "R", "D", "S", "/w"].join("\n\n"));
+	});
+
+	it("keeps pi 1.9.1's model section between skills and cwd", () => {
+		const sections = { skills: "S", model: "M", cwd: "/w", myextension: "X" };
+		assert.equal(replayedSystemPrompt([systemMessage({ sections })]), ["S", "M", "/w", "X"].join("\n\n"));
 	});
 
 	it("ranks a section pi does not know about after cwd", () => {

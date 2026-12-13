@@ -27,7 +27,7 @@ import {
  *  turn. */
 const SECTION_RANK = new Map<string, number>([
 	["preamble", 0], ["tools", 1], ["rules", 2], ["docs", 3], ["addendum", 4],
-	["project_context", 5], ["skills", 6], ["cwd", 7],
+	["project_context", 5], ["skills", 6], ["model", 7], ["cwd", 8],
 ]);
 
 /**
