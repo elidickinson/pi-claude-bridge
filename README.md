@@ -71,6 +71,7 @@ Create `~/.pi/agent/claude-bridge.json`
 - `forceTwoHundredK` - array of model ids to pin to 200K context (bare id, no `[1m]` suffix). Use if pi-ai declares a model at 1M but Claude Code won't serve it on your plan.
 - `plan` - set to `"max"` on a Max (or Team Premium/Enterprise) plan to run Opus 4.6 with 1M context (default `"pro"`).
 - `longContextExtraUsage` - set to `true` to run Opus 4.6 (on Pro) and Sonnet 4.6 with 1M context, billed through Extra Usage.
+- `stopAtPlanLimit` - set to `true` to end the turn with a rate-limit error when a plan window (5-hour or weekly) is used up and Claude Code would carry on billing Extra Usage. New requests are refused until the window resets (5 minutes when Claude Code sends no reset time), so a fallback model in pi can take over. Extra Usage you chose with `longContextExtraUsage` is unaffected.
 
 ### Model overrides
 

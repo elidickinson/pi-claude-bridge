@@ -24,6 +24,11 @@ export interface Config {
 		// Anthropic billing). Enables Sonnet 4.6 [1m] on every plan and Opus 4.6
 		// [1m] on Pro.
 		longContextExtraUsage?: boolean;
+		// Set to true to end the turn with a rate-limit error when a plan window is used up
+		// and Claude Code would carry on billing Extra Usage, and to refuse new requests until
+		// that window resets, so pi's model fallback can take over. Off by default: Claude
+		// Code's own behaviour. Extra Usage you opted into (longContextExtraUsage) is unaffected.
+		stopAtPlanLimit?: boolean;
 		// Model ids (e.g. "claude-future-9") whose declared 1M context Claude Code
 		// does not actually serve; pins them to the bare id at 200K.
 		forceTwoHundredK?: string[];

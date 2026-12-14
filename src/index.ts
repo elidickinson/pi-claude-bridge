@@ -54,6 +54,23 @@ const MODELS = buildModels(getModels("anthropic"));
 let providerSettings: NonNullable<Config["provider"]> = {};
 let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false };
 
+/** With provider.stopAtPlanLimit: the used-up plan window, and until when requests are refused rather
+ *  than billed to Extra Usage. Process-wide, like the plan itself. */
+let planLimit: { info: { rateLimitType?: string; resetsAt?: number }; until: number } | undefined;
+/** A rejection with no reset time: refuse for this long, then let one request find out. */
+const PLAN_LIMIT_PROBE_MS = 5 * 60_000;
+
+function planLimitFailure(model: { id: string }): string | undefined {
+	if (!providerSettings.stopAtPlanLimit || !planLimit || extraUsageByChoice(model, longContextSettings)) return undefined;
+	if (Date.now() >= planLimit.until) {
+		planLimit = undefined;
+		return undefined;
+	}
+	return describeRateLimitFailure(planLimit.info, PLAN_LIMIT_STOP);
+}
+
+const PLAN_LIMIT_STOP = "plan limit reached, and provider.stopAtPlanLimit keeps requests off Extra Usage until it resets";
+
 // --- Session persistence ---
 
 /** Mirror of the CC conversation one pi session's turns are running on. One
@@ -758,7 +775,12 @@ export const __test = {
 	resetRateLimitWarn() {
 		rateLimitWarnings.clear();
 		warnedUnplannedOverage = false;
+		planLimit = undefined;
 	},
+	setProviderSettings(settings: NonNullable<Config["provider"]>) {
+		providerSettings = settings;
+	},
+	streamClaudeAgentSdk,
 	toBridgeContext,
 	isolatedStreamFn,
 	effortForReasoning,
@@ -1587,6 +1609,21 @@ async function consumeQuery(
 				warnedUnplannedOverage = true;
 				piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
 			}
+			if (info?.status === "rejected" && info.isUsingOverage === true && providerSettings.stopAtPlanLimit
+				&& !extraUsageByChoice(model, longContextSettings)) {
+				// Extra Usage is serving the used-up window: end the query here so nothing more
+				// is billed there, and refuse new requests until the window resets.
+				planLimit = { info, until: info.resetsAt ? info.resetsAt * 1000 : Date.now() + PLAN_LIMIT_PROBE_MS };
+				const stopped = describeRateLimitFailure(info, PLAN_LIMIT_STOP);
+				if (queryCtx.turnOutput && queryCtx.currentPiStream) {
+					queryCtx.turnOutput.stopReason = "error";
+					queryCtx.turnOutput.errorMessage = stopped;
+				}
+				queryCtx.promptStream?.end();
+				piUI?.notify(`Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}): stopped instead of billing Extra Usage`, "warning");
+				failure = new Error(stopped);
+				break;
+			}
 			if (info?.status === "rejected") {
 				// Held so the failure Claude Code sends next can be named as a rate limit.
 				queryCtx.rateLimitRejection = info;
@@ -1802,6 +1839,17 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const sourceContext = context;
 	context = toBridgeContext(context);
 	traceInput(traceCallId, sourceContext, context, model, options);
+
+	// A used-up plan window with provider.stopAtPlanLimit: refuse before starting Claude Code, whose
+	// next request would otherwise be billed to Extra Usage.
+	const limited = planLimitFailure(model);
+	if (limited) {
+		const refused = createAssistantMessageEventStream();
+		const output = newAssistantOutput(model, "", "error", limited);
+		queueMicrotask(() => endStream(refused, { type: "error", reason: "error", error: output }));
+		traceEvent("route", { callId: traceCallId, route: "plan-limit" });
+		return refused;
+	}
 
 	// Pi's compaction, branch-summary and bug-report calls use cacheRetention:"none"
 	// in completeSummarization. Their prompts are one-off, so route them to an isolated
