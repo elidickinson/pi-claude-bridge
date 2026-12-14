@@ -179,10 +179,11 @@ describe("consumeQuery forwarding rate_limit_event", () => {
 			__test.setPiUI(null);
 		}
 
+		const at = (resetsAt) => new Date(resetsAt * 1000).toLocaleTimeString();
 		assert.deepEqual(notices, [
-			"Claude rate limit warning: 88% used (five_hour)",
-			"Claude rate limit warning: 85% used (seven_day)",
-			"Claude rate limit warning: 80% used (seven_day)",
+			`Claude rate limit warning: 88% used (five_hour) — resets at ${at(1791580200)}`,
+			`Claude rate limit warning: 85% used (seven_day) — resets at ${at(weeklyReset)}`,
+			`Claude rate limit warning: 80% used (seven_day) — resets at ${at(weeklyReset + 7 * 86400)}`,
 		]);
 	});
 

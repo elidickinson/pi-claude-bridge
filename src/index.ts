@@ -1642,7 +1642,8 @@ async function consumeQuery(
 				const rolledOver = resetsAt !== undefined && previous?.resetsAt !== undefined && resetsAt !== previous.resetsAt;
 				if (!previous || rolledOver || step > previous.step || threshold !== previous.threshold) {
 					rateLimitWarnings.set(rateLimitType, { resetsAt: resetsAt ?? previous?.resetsAt, step, threshold });
-					piUI?.notify(`Claude rate limit warning: ${percent}% used (${rateLimitType ?? ""})`, "warning");
+					const resetAt = resetsAt ?? previous?.resetsAt; // Unix seconds, as in the rejected branch
+					piUI?.notify(`Claude rate limit warning: ${percent}% used (${rateLimitType ?? ""})${resetAt ? ` — resets at ${new Date(resetAt * 1000).toLocaleTimeString()}` : ""}`, "warning");
 				} else {
 					previous.resetsAt ??= resetsAt;
 				}
