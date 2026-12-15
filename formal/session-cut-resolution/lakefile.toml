@@ -1,0 +1,6 @@
+name = "session_cut_resolution_formal"
+version = "0.1.0"
+defaultTargets = ["SessionCutResolution"]
+
+[[lean_lib]]
+name = "SessionCutResolution"
