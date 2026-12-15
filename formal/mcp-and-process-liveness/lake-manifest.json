@@ -1,0 +1,5 @@
+{"version": "1.1.0",
+ "packagesDir": ".lake/packages",
+ "packages": [],
+ "name": "mcp_and_process_liveness_formal",
+ "lakeDir": ".lake"}

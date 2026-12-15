@@ -1,0 +1,6 @@
+name = "mcp_and_process_liveness_formal"
+version = "0.1.0"
+defaultTargets = ["McpAndProcessLiveness"]
+
+[[lean_lib]]
+name = "McpAndProcessLiveness"
