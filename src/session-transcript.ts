@@ -89,24 +89,82 @@ export function resolveRecordingCut(records: readonly RecordEntry[], recorded: R
 }
 
 /** The block CC recorded for each tool result pi still holds unchanged (its
- * digest is in the old recording), by pi tool call id. CC sends oversized
- * output as a notice naming a saved file and an image with a block naming its
- * saved path, while pi holds the full output: a rewrite from pi's form would
- * send the model content it never saw. CC's key order also differs from ours. */
-export function recordedToolResults(records: readonly RecordEntry[], recordedDigests: readonly string[], messages: readonly PiMessage[]): Map<string, ToolResultBlock> {
-	const byId = new Map<string, ToolResultBlock>();
+ * digest matches an unconsumed recorded slot), keyed by pi message index.
+ * Keying by message index (and matching each recorded slot's transcript record
+ * UUID when available) prevents non-Anthropic per-turn tool IDs (e.g.
+ * `functions.read:0` repeated across turns) or sanitized ID collisions from
+ * overwriting earlier turns or resurrecting redacted tool outputs. */
+export function recordedToolResults(
+	records: readonly RecordEntry[],
+	recordedDigests: readonly string[],
+	messages: readonly PiMessage[],
+	recordedUuids?: readonly (string | null)[],
+): Map<number, ToolResultBlock> {
+	const byRecordUuid = new Map<string, Map<string, ToolResultBlock>>();
+	const occurrencesById = new Map<string, ToolResultBlock[]>();
 	for (const record of records) {
 		const content = record.type === "user" ? (record.message as { content?: unknown } | undefined)?.content : undefined;
 		if (!Array.isArray(content)) continue;
-		for (const block of content) if (block?.type === "tool_result") byId.set(block.tool_use_id, block);
+		let perRecord: Map<string, ToolResultBlock> | undefined;
+		if (typeof record.uuid === "string") {
+			perRecord = byRecordUuid.get(record.uuid);
+			if (!perRecord) byRecordUuid.set(record.uuid, perRecord = new Map());
+		}
+		for (const block of content) {
+			if (block?.type !== "tool_result" || typeof block.tool_use_id !== "string") continue;
+			perRecord?.set(block.tool_use_id, block);
+			let list = occurrencesById.get(block.tool_use_id);
+			if (!list) occurrencesById.set(block.tool_use_id, list = []);
+			list.push(block);
+		}
 	}
-	const unchanged = new Set(recordedDigests);
+
+	const hasAlignedUuids = Array.isArray(recordedUuids) && recordedUuids.length === recordedDigests.length;
+	const consumedSlots = new Set<number>();
+	const remainingDigestCounts = new Map<string, number>();
+	for (const d of recordedDigests) remainingDigestCounts.set(d, (remainingDigestCounts.get(d) ?? 0) + 1);
+
 	const ids = new Map<string, string>();
-	const results = new Map<string, ToolResultBlock>();
-	for (const message of messages) {
-		if (message.role !== "toolResult" || !unchanged.has(digestMessage(message))) continue;
+	const results = new Map<number, ToolResultBlock>();
+	for (const [piIndex, message] of messages.entries()) {
+		if (message.role === "assistant" && Array.isArray(message.content)) {
+			for (const block of message.content) {
+				if (block.type === "toolCall") sanitizeToolId(block.id, ids);
+			}
+			continue;
+		}
+		if (message.role !== "toolResult") continue;
 		const id = sanitizeToolId(message.toolCallId, ids);
-		if (byId.has(id)) results.set(message.toolCallId, byId.get(id)!);
+		const digest = digestMessage(message);
+		const count = remainingDigestCounts.get(digest) ?? 0;
+		if (count <= 0) continue;
+
+		if (hasAlignedUuids) {
+			let matchedBlock: ToolResultBlock | undefined;
+			for (let slot = 0; slot < recordedDigests.length; slot++) {
+				if (consumedSlots.has(slot) || recordedDigests[slot] !== digest) continue;
+				const uuid = recordedUuids![slot];
+				const candidate = uuid ? byRecordUuid.get(uuid)?.get(id) : undefined;
+				if (candidate) {
+					consumedSlots.add(slot);
+					matchedBlock = candidate;
+					break;
+				}
+			}
+			if (matchedBlock) {
+				remainingDigestCounts.set(digest, count - 1);
+				results.set(piIndex, matchedBlock);
+				continue;
+			}
+		}
+
+		// Fallback when no UUID map was supplied (or anchor was null): only reuse
+		// when `tool_use_id` occurred uniquely in `records`, preventing cross-turn bleed.
+		const list = occurrencesById.get(id);
+		if (list?.length === 1) {
+			remainingDigestCounts.set(digest, count - 1);
+			results.set(piIndex, list[0]);
+		}
 	}
 	return results;
 }
