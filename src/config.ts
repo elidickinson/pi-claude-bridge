@@ -14,7 +14,10 @@ export interface Config {
 	askClaude?: { enabled?: boolean };
 	/** Low-level Claude Agent SDK plumbing. Most users won't need these. */
 	provider?: {
+		/** Ignored if set to false: pi owns tool execution under bypassPermissions, so --strict-mcp-config is always enforced. */
 		strictMcpConfig?: boolean;
+		/** Send prompts verbatim without Claude Code @path file-mention expansion. Auto-enabled when pi provides no read tool. */
+		verbatimPrompts?: boolean;
 		autoMemoryEnabled?: boolean;
 		pathToClaudeCodeExecutable?: string;
 		// Subscription plan tier. Setting to "max" enables Opus 4.6 at 1M context;
@@ -61,6 +64,10 @@ export function loadConfig(): Config {
 	}
 	// Normalize unset to "claude_code" and false/null to absent so each state hashes one way.
 	const provider = { ...global.provider };
+	if (provider.strictMcpConfig === false) {
+		console.error("claude-bridge: ignoring provider.strictMcpConfig=false; external MCP auto-loading is disabled under bypassPermissions");
+		provider.strictMcpConfig = true;
+	}
 	if (preset === undefined || preset === "claude_code") provider.systemPromptPreset = "claude_code";
 	else delete provider.systemPromptPreset;
 	return { askClaude: global.askClaude, provider };
