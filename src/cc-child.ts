@@ -59,25 +59,74 @@ const PARENT_SESSION_VARS = [
 	"CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
 ];
 
+// Execution hooks, parent IPC endpoints, and manifest-disabling flags that must never
+// leak into a bridge-managed Claude Code child — even when CLAUDECODE itself was unset
+// in the parent shell or supplied via per-request provider env overrides.
+const ALWAYS_STRIPPED_CHILD_VARS = [
+	"CLAUDE_ENV_FILE",
+	"CLAUDE_CODE_EXECPATH",
+	"CLAUDE_CODE_SSE_PORT",
+	"CLAUDE_CODE_MESSAGING_SOCKET",
+	"CLAUDE_CODE_MESSAGING_TOKEN",
+	"CLAUDE_AGENT_SDK_DISABLE_MCP_MANIFESTS",
+];
+
+const FORBIDDEN_OVERRIDE_VARS = new Set([
+	...ALWAYS_STRIPPED_CHILD_VARS,
+	"CLAUDECODE",
+	"CLAUDE_CODE_CHILD_SESSION",
+	"CLAUDE_CODE_SESSION_ID",
+	"CLAUDE_CODE_SESSION_ATTENDED",
+	"CLAUDE_PID",
+]);
+
 // The bridge reads and writes Claude Code's session files through pi's own values of
 // these, so a child pointed elsewhere would resume a session the bridge never wrote.
-const SESSION_STORAGE_VARS = ["CLAUDE_CONFIG_DIR", "HOME", "USERPROFILE"];
+const SESSION_STORAGE_VARS = ["CLAUDE_CONFIG_DIR", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"];
+
+// `{ ...parent }` turns Windows's case-insensitive process.env proxy into a plain
+// case-sensitive JS object. Delete matching keys case-insensitively before unsetting,
+// overriding, or applying CC_CHILD_ENV so mixed-case variants cannot survive alongside
+// or override canonical uppercase guards in child_process.spawn().
+function deleteEnvCaseInsensitive(env: NodeJS.ProcessEnv, target: string): void {
+	const upper = target.toUpperCase();
+	for (const key of Object.keys(env)) {
+		if (key.toUpperCase() === upper) delete env[key];
+	}
+}
+
+function hasTruthyEnvCaseInsensitive(env: NodeJS.ProcessEnv, target: string): boolean {
+	const upper = target.toUpperCase();
+	for (const [key, value] of Object.entries(env)) {
+		if (key.toUpperCase() === upper && Boolean(value)) return true;
+	}
+	return false;
+}
 
 // Environment for every Claude Code subprocess. Config (ANTHROPIC_*, CLAUDE_CONFIG_DIR,
-// CLAUDE_CODE_USE_BEDROCK, ...) always passes through; parent-session markers are
-// dropped only when CLAUDECODE says pi was started from inside Claude Code. `overrides`
-// is pi's per-request provider env (a stored credential's `env`, or the caller's), which
-// takes precedence over process.env; an empty value removes the variable, since pi's
-// auth.json only allows strings. CC_CHILD_ENV goes last so its guards always hold.
+// CLAUDE_CODE_USE_BEDROCK, ...) always passes through; dangerous execution/IPC hooks are
+// always stripped, and remaining parent-session markers are dropped when CLAUDECODE says
+// pi was started from inside Claude Code. `overrides` is pi's per-request provider env
+// (a stored credential's `env`, or the caller's), which takes precedence over process.env;
+// an empty value removes the variable, since pi's auth.json only allows strings.
+// CC_CHILD_ENV goes last (after purging case variants) so its guards always hold.
 export function ccChildEnv(overrides: Record<string, string> = {}, parent: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	const storage = Object.keys(overrides).filter((name) => SESSION_STORAGE_VARS.includes(name.toUpperCase()));
 	if (storage.length) throw new Error(`claude-bridge: provider env can't set ${storage.join(", ")}; the bridge reads Claude Code's session files through pi's own values`);
+	const forbidden = Object.entries(overrides)
+		.filter(([name, value]) => value !== "" && FORBIDDEN_OVERRIDE_VARS.has(name.toUpperCase()))
+		.map(([name]) => name);
+	if (forbidden.length) throw new Error(`claude-bridge: provider env can't set ${forbidden.join(", ")}; child execution hooks and parent session bindings are managed by the bridge`);
 	const env: NodeJS.ProcessEnv = { ...parent };
-	if (parent.CLAUDECODE) for (const name of PARENT_SESSION_VARS) delete env[name];
-	for (const [name, value] of Object.entries(overrides)) {
-		if (value === "") delete env[name];
-		else env[name] = value;
+	for (const name of ALWAYS_STRIPPED_CHILD_VARS) deleteEnvCaseInsensitive(env, name);
+	if (hasTruthyEnvCaseInsensitive(parent, "CLAUDECODE")) {
+		for (const name of PARENT_SESSION_VARS) deleteEnvCaseInsensitive(env, name);
 	}
+	for (const [name, value] of Object.entries(overrides)) {
+		deleteEnvCaseInsensitive(env, name);
+		if (value !== "") env[name] = value;
+	}
+	for (const guard of Object.keys(CC_CHILD_ENV)) deleteEnvCaseInsensitive(env, guard);
 	return { ...env, ...CC_CHILD_ENV };
 }
 
