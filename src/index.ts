@@ -86,8 +86,15 @@ function loadPlanLimit() {
 /** A rejection with no reset time: refuse for this long, then let one request find out. */
 const PLAN_LIMIT_PROBE_MS = 5 * 60_000;
 
+/** Whether stopAtPlanLimit keeps this model off Extra Usage: not for a model listed in stopAtPlanLimitExcept. */
+function stopsAtPlanLimit(model: { id: string }): boolean {
+	if (!providerSettings.stopAtPlanLimit || extraUsageByChoice(model, longContextSettings)) return false;
+	const except = Array.isArray(providerSettings.stopAtPlanLimitExcept) ? providerSettings.stopAtPlanLimitExcept : [];
+	return !except.some((p) => typeof p === "string" && (p.endsWith("*") ? model.id.startsWith(p.slice(0, -1)) : model.id === p));
+}
+
 function planLimitFailure(model: { id: string }): string | undefined {
-	if (!providerSettings.stopAtPlanLimit || extraUsageByChoice(model, longContextSettings)) return undefined;
+	if (!stopsAtPlanLimit(model)) return undefined;
 	if (!planLimit) loadPlanLimit();
 	if (!planLimit) return undefined;
 	if (Date.now() >= planLimit.until) {
@@ -1642,8 +1649,7 @@ async function consumeQuery(
 				warnedUnplannedOverage = true;
 				piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
 			}
-			if (info?.status === "rejected" && info.isUsingOverage === true && providerSettings.stopAtPlanLimit
-				&& !extraUsageByChoice(model, longContextSettings)) {
+			if (info?.status === "rejected" && info.isUsingOverage === true && stopsAtPlanLimit(model)) {
 				// Extra Usage is serving the used-up window: end the query here so nothing more
 				// is billed there, and refuse new requests until the window resets.
 				planLimit = { info, until: info.resetsAt ? info.resetsAt * 1000 : Date.now() + PLAN_LIMIT_PROBE_MS };

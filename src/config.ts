@@ -29,6 +29,9 @@ export interface Config {
 		// that window resets, so pi's model fallback can take over. Off by default: Claude
 		// Code's own behaviour. Extra Usage you opted into (longContextExtraUsage) is unaffected.
 		stopAtPlanLimit?: boolean;
+		// Model ids that carry on to Extra Usage anyway when stopAtPlanLimit is on, e.g.
+		// ["claude-mythos-*"] for a model with no other way to run. A trailing * matches any suffix.
+		stopAtPlanLimitExcept?: string[];
 		// Model ids (e.g. "claude-future-9") whose declared 1M context Claude Code
 		// does not actually serve; pins them to the bare id at 200K.
 		forceTwoHundredK?: string[];

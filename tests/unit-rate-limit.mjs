@@ -425,6 +425,25 @@ describe("provider.stopAtPlanLimit", () => {
 		assert.ok(notices.some((n) => n.includes("billed to Extra Usage")), notices.join("\n"));
 	});
 
+	it("a model in stopAtPlanLimitExcept carries on to Extra Usage; other models still stop", async () => {
+		const mythos = { ...fixtureModel, id: "claude-mythos-5-2" };
+		__test.setProviderSettings({ stopAtPlanLimit: true, stopAtPlanLimitExcept: ["claude-mythos-*"] });
+		__test.setPiUI({ notify: () => {} });
+		const c = await run([served(inAnHour()), afterIt], mythos);
+		assert.notEqual(c.turnOutput.stopReason, "error", "Mythos kept going on Extra Usage");
+		const opusTurn = await run([served(inAnHour()), afterIt]);
+		assert.equal(opusTurn.turnOutput.stopReason, "error", "Opus still stops");
+		// The window Opus saved refuses Opus but not Mythos, in this process and in a fresh one.
+		assert.match((await nextCall())?.errorMessage ?? "", /stopAtPlanLimit/);
+		const started = () => Promise.race([nextCall(mythos).then((e) => e?.errorMessage ?? ""), new Promise((r) => setTimeout(() => r("started"), 200))]);
+		assert.doesNotMatch(String(await started()), /stopAtPlanLimit/);
+		__test.forgetPlanLimitInMemory();
+		assert.doesNotMatch(String(await started()), /stopAtPlanLimit/);
+		// An exact id matches only itself.
+		__test.setProviderSettings({ stopAtPlanLimit: true, stopAtPlanLimitExcept: ["claude-mythos-5-1"] });
+		assert.match((await nextCall(mythos))?.errorMessage ?? "", /stopAtPlanLimit/);
+	});
+
 	it("stops only a used-up window that Extra Usage is serving", async () => {
 		__test.setProviderSettings({ stopAtPlanLimit: true });
 		__test.setPiUI({ notify: () => {} });
