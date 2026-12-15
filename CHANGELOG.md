@@ -2,7 +2,7 @@
 
 ## UNRELEASED
 
-- **Add: `provider.waitForUsageReset` waits out a subscription limit** — Off by default. When on, a turn that fails on a subscription limit is retried after the limit resets, as Claude Code's own auto-continue does.
+- **Add: `provider.waitForUsageReset` waits out a subscription limit** — Off by default. When on, the bridge retries a turn that fails on a subscription limit after the limit resets, as Claude Code's own auto-continue does.
 
 ## 0.13.3 — 2026-12-09
 

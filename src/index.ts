@@ -26,7 +26,7 @@ import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
 import { forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, summarySessionFor } from "./session-cwd.js";
 import { updateUsage, type SdkUsage } from "./usage.js";
-import { rateLimitResponse } from "./rate-limit.js";
+import { rateLimitResponse, sleepUntil, USAGE_RESET_WAITS, usageResetResumeAt, type RateLimitRejection } from "./rate-limit.js";
 import { BRIDGE_VERSION, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId, traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict } from "./cache-trace.js";
 import { DEBUG, debug, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
 import { bundledClaudeExecutable, CC_CHILD_ENV, ccChildEnv, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText } from "./cc-child.js";
@@ -346,7 +346,7 @@ function extractUserPromptBlocks(messages: Context["messages"]): PromptBlock[] |
  *  treats as a tool failure and refuses to retry. "quota exceeded" is on pi-ai's non-retryable
  *  list, which wins over its retryable "rate limit" pattern, so pi hands the rejected window
  *  straight to fallback instead of retrying a limit that resets in hours (issue #183). */
-function describeRateLimitFailure(rejection: { rateLimitType?: string; resetsAt?: number }, failure: string): string {
+function describeRateLimitFailure(rejection: RateLimitRejection, failure: string): string {
 	const kind = rejection.rateLimitType ? ` (${rejection.rateLimitType})` : "";
 	const resets = rejection.resetsAt ? ` — resets ${new Date(rejection.resetsAt * 1000).toLocaleTimeString()}` : ""; // resetsAt: Unix seconds (unit undocumented in the SDK; observed)
 	return `Claude quota exceeded — rate limit${kind}${resets}: ${failure}`;
@@ -859,6 +859,9 @@ let warnedUnplannedOverage = false;
  *  anything ends clean — so assert it where the real sessions are, and let
  *  diag/audit-warnings.mjs scan for it. */
 function closeSessionQueries(piSessionId: string): void {
+	for (const wait of [...activeUsageResetWaits]) {
+		if (wait.piSessionId === piSessionId) wait.cancel();
+	}
 	for (const c of [...activeQueryContexts]) {
 		if (c.piSessionId !== piSessionId) continue;
 		debug(
@@ -1575,6 +1578,7 @@ async function consumeQuery(
 				failure = new Error(resultError);
 				break;
 			}
+			queryCtx.rateLimitRejection = null;
 		}
 		if (message.type === "rate_limit_event") {
 			const info = message.rate_limit_info;
@@ -1590,15 +1594,18 @@ async function consumeQuery(
 				piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
 			}
 			if (info?.status === "rejected") {
-				// Held so the failure Claude Code sends next can be named as a rate limit.
-				queryCtx.rateLimitRejection = info;
+				// Only hold a real rejection; overage-served requests succeed and must not label later errors.
+				queryCtx.rateLimitRejection = info.isUsingOverage ? null : info;
 				// resetsAt is Unix seconds, not milliseconds.
 				const resetsAt = info.resetsAt ? new Date(info.resetsAt * 1000).toLocaleTimeString() : undefined;
 				// isUsingOverage: the plan limit is hit but Extra Usage is serving (and billing) requests.
 				piUI?.notify(info.isUsingOverage
 					? `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — requests are now billed to Extra Usage${resetsAt ? ` until ${resetsAt}` : ""}`
 					: `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — resets at ${resetsAt ?? "unknown"}`, "warning");
+			} else if (info?.status === "allowed") {
+				queryCtx.rateLimitRejection = null;
 			} else if (info?.status === "allowed_warning") {
+				queryCtx.rateLimitRejection = null;
 				const { rateLimitType, resetsAt, surpassedThreshold: threshold } = info;
 				const previous = rateLimitWarnings.get(rateLimitType);
 				const percent = Math.round((info.utilization ?? 0) * 100);
@@ -1795,50 +1802,64 @@ function dropParkedQuery(c: QueryContext): void {
 	debug("provider: discarded parked query; its recorded prefix remains available for a fork");
 }
 
-/** The rejection behind each turn a rate limit failed, for provider.waitForUsageReset. */
-const rateLimitedTurns = new WeakMap<AssistantMessage, { rateLimitType?: string; resetsAt?: number }>();
-// Claude Code's own auto-continue skips resets further out, and resumes 30-90 s after one.
-const USAGE_RESET_MAX_WAIT_MS = 24 * 60 * 60 * 1000;
-const USAGE_RESET_WAITS = 3;
+// Keyed by turnOutput so waitForUsageReset reads the rejection without mutating AssistantMessage.
+const rateLimitedTurns = new WeakMap<AssistantMessage, RateLimitRejection>();
+const activeUsageResetWaits = new Set<{ piSessionId: string | null; cancel: () => void }>();
 
-/** Provider entry point. Pi calls this for each new prompt and each tool result. */
 function streamProvider(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
-	if (!providerSettings.waitForUsageReset) return streamClaudeAgentSdk(model, context, options);
+	if (providerSettings.waitForUsageReset !== true) return streamClaudeAgentSdk(model, context, options);
 	const stream = createAssistantMessageEventStream();
 	void (async () => {
-		for (let waits = 0; ; waits++) {
-			const resetsAt = await forwardUnlessRateLimited(streamClaudeAgentSdk(model, context, options), stream, waits < USAGE_RESET_WAITS);
-			if (resetsAt === undefined) return;
-			const resumeAt = Math.max(resetsAt * 1000, Date.now()) + 30_000 + Math.random() * 60_000;
-			debug(`provider: usage limit, retrying the call at ${new Date(resumeAt).toISOString()} (wait ${waits + 1})`);
-			piUI?.notify(`Claude usage limit: waiting to retry at ${new Date(resumeAt).toLocaleTimeString()}`, "warning");
-			if (!await sleepUnlessAborted(resumeAt - Date.now(), options?.signal)) {
-				const output = newAssistantOutput(model, "", "aborted", "Operation aborted");
-				endStream(stream, { type: "error", reason: "aborted", error: output });
-				return;
+		try {
+			for (let waits = 0; ; waits++) {
+				const resumeAt = await forwardUnlessRateLimited(streamClaudeAgentSdk(model, context, options), stream, waits < USAGE_RESET_WAITS);
+				if (resumeAt === undefined) return;
+				if (options?.signal?.aborted) {
+					const output = newAssistantOutput(model, "", "aborted", "Operation aborted");
+					endStream(stream, { type: "error", reason: "aborted", error: output });
+					return;
+				}
+				debug(`provider: usage limit, retrying the call at ${new Date(resumeAt).toISOString()} (wait ${waits + 1}/${USAGE_RESET_WAITS})`);
+				try {
+					piUI?.notify?.(`Claude usage limit: waiting to retry at ${new Date(resumeAt).toLocaleTimeString()}`, "warning");
+				} catch (error) {
+					debug("provider: usage limit notify failed", error);
+				}
+				const waitAbort = new AbortController();
+				const wait = { piSessionId: options?.sessionId ?? null, cancel: () => waitAbort.abort() };
+				const onOuterAbort = () => waitAbort.abort();
+				activeUsageResetWaits.add(wait);
+				if (options?.signal?.aborted) waitAbort.abort();
+				else options?.signal?.addEventListener("abort", onOuterAbort, { once: true });
+				let resumed: boolean;
+				try {
+					resumed = await sleepUntil(resumeAt, waitAbort.signal);
+				} finally {
+					options?.signal?.removeEventListener("abort", onOuterAbort);
+					activeUsageResetWaits.delete(wait);
+				}
+				if (!resumed) {
+					const output = newAssistantOutput(model, "", "aborted", "Operation aborted");
+					endStream(stream, { type: "error", reason: "aborted", error: output });
+					return;
+				}
 			}
+		} catch (error) {
+			const aborted = Boolean(options?.signal?.aborted);
+			const output = newAssistantOutput(model, "", aborted ? "aborted" : "error", aborted ? "Operation aborted" : errorMessage(error));
+			endStream(stream, { type: "error", reason: aborted ? "aborted" : "error", error: output });
 		}
 	})();
 	return stream;
 }
 
-/** False if `signal` aborts first. */
-function sleepUnlessAborted(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
-	if (signal?.aborted) return Promise.resolve(false);
-	return new Promise((resolve) => {
-		const onAbort = () => { clearTimeout(timer); resolve(false); };
-		const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(true); }, ms);
-		signal?.addEventListener("abort", onAbort, { once: true });
-	});
-}
-
-/** Forwards one call's events, except a rate-limit failure that came before any output
- *  and resets within the wait limit: that call is retried, so its reset is returned. */
 async function forwardUnlessRateLimited(call: AssistantMessageEventStream, stream: AssistantMessageEventStream, mayWait: boolean): Promise<number | undefined> {
 	let forwarded = false;
 	for await (const event of call) {
-		const resetsAt = mayWait && !forwarded && event.type === "error" ? rateLimitedTurns.get(event.error)?.resetsAt : undefined;
-		if (resetsAt !== undefined && resetsAt * 1000 - Date.now() <= USAGE_RESET_MAX_WAIT_MS) return resetsAt;
+		const resumeAt = mayWait && !forwarded && event.type === "error" && event.reason === "error"
+			? usageResetResumeAt(rateLimitedTurns.get(event.error))
+			: undefined;
+		if (resumeAt !== undefined) return resumeAt;
 		forwarded = true;
 		stream.push(event);
 	}
@@ -2400,7 +2421,7 @@ export default function (pi: ExtensionAPI) {
 		// This allows /reload to work — the old instance clears the flag so
 		// the new instance can register fresh without wrapping stale state.
 		const g = globalThis as Record<symbol, any>;
-		if (g[ACTIVE_STREAM_SIMPLE_KEY] === streamClaudeAgentSdk) {
+		if (g[ACTIVE_STREAM_SIMPLE_KEY] === streamProvider) {
 			debug(`${event}: clearing ACTIVE_STREAM_SIMPLE_KEY`);
 			g[ACTIVE_STREAM_SIMPLE_KEY] = undefined;
 		}
@@ -2508,7 +2529,7 @@ export default function (pi: ExtensionAPI) {
 	};
 	if (!g[ACTIVE_STREAM_SIMPLE_KEY]) {
 		// First instance: store our streamSimple and register.
-		g[ACTIVE_STREAM_SIMPLE_KEY] = streamClaudeAgentSdk;
+		g[ACTIVE_STREAM_SIMPLE_KEY] = streamProvider;
 		pi.registerProvider(PROVIDER_ID, providerConfig);
 	} else {
 		// Later instance: register only if this session's registry lacks the provider.
