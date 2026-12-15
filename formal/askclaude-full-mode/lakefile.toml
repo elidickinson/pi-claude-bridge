@@ -1,0 +1,6 @@
+name = "askclaude_full_mode_formal"
+version = "0.1.0"
+defaultTargets = ["AskClaudeFullMode"]
+
+[[lean_lib]]
+name = "AskClaudeFullMode"
