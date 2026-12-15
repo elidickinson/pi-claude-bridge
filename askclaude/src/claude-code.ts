@@ -171,17 +171,36 @@ export interface ProviderSettings {
 	pathToClaudeCodeExecutable?: string;
 }
 
-/** The `provider` block of the bridge's global config (~/.pi/agent/claude-bridge.json).
- *  A missing or unparseable file reads as no settings. */
-export function loadProviderSettings(): ProviderSettings {
+export interface AskClaudeSettings {
+	/** Allow `mode: "full"` delegations (`bypassPermissions` write/bash). Default: true. */
+	allowFullMode?: boolean;
+	/** Require interactive `ctx.ui.confirm` approval before running `mode: "full"`. Default: true. */
+	confirmFullMode?: boolean;
+}
+
+function readGlobalBridgeConfig(): Record<string, unknown> {
 	const path = join(getAgentDir(), "claude-bridge.json");
 	if (!existsSync(path)) return {};
 	try {
-		return { ...JSON.parse(readFileSync(path, "utf-8")).provider };
+		const parsed: unknown = JSON.parse(readFileSync(path, "utf-8"));
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
 	} catch (e) {
 		console.error(`pi-claude-bridge-askclaude: failed to parse ${path}: ${e}`);
 		return {};
 	}
+}
+
+/** The `provider` block of the bridge's global config (~/.pi/agent/claude-bridge.json).
+ *  A missing or unparseable file reads as no settings. */
+export function loadProviderSettings(): ProviderSettings {
+	const provider = readGlobalBridgeConfig().provider;
+	return provider && typeof provider === "object" && !Array.isArray(provider) ? { ...(provider as ProviderSettings) } : {};
+}
+
+/** The `askClaude` block of ~/.pi/agent/claude-bridge.json. */
+export function loadAskClaudeSettings(): AskClaudeSettings {
+	const askClaude = readGlobalBridgeConfig().askClaude;
+	return askClaude && typeof askClaude === "object" && !Array.isArray(askClaude) ? { ...(askClaude as AskClaudeSettings) } : {};
 }
 
 // --- From src/convert.ts ---

@@ -9,7 +9,7 @@ import { query, type SDKMessage, type SettingSource } from "@anthropic-ai/claude
 import { createSession, deleteSession } from "cc-session-io";
 import { Type } from "typebox";
 import {
-	CLAUDE_MD_EXCLUDES, ccChildEnv, convertPiMessages, debug, errorMessage, loadProviderSettings, makeCliDebugOptions,
+	CLAUDE_MD_EXCLUDES, ccChildEnv, convertPiMessages, debug, errorMessage, loadAskClaudeSettings, loadProviderSettings, makeCliDebugOptions,
 	QueryProcess, REASONING_TO_EFFORT, resultErrorText, type ProviderSettings,
 } from "./claude-code.js";
 import { buildActionSummary, type ToolCallState } from "./ui.js";
@@ -48,15 +48,22 @@ const ASKCLAUDE_TOOL_NAMES = new Map(Object.entries({ read: "Read", write: "Writ
 const PREVIEW_MAX_CHARS = 1000;
 const PREVIEW_MAX_LINES = 6;
 
-const askClaudeParams = Type.Object({
-	prompt: Type.String({ description: "The question or task for Claude Code. By default Claude sees the recorded conversation history. Don't research up front, let Claude explore." }),
-	mode: Type.Optional(StringEnum(["read", "full", "none"] as const, {
-		description: '"read" (default): questions about the codebase — review, analysis, explain. "none": general knowledge only (no file access). "full": allows writing and bash execution (careful: runs without feedback to pi).',
-	})),
-	model: Type.Optional(Type.String({ description: 'Claude model (e.g. "opus", "sonnet", "haiku", or full ID). Defaults to "opus".' })),
-	thinking: Type.Optional(StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, { description: "Thinking effort level. Omit to use Claude Code's default." })),
-	isolated: Type.Optional(Type.Boolean({ description: "When true, Claude sees only this prompt (clean session). When false (default), Claude sees the recorded conversation history." })),
-});
+function makeAskClaudeParams(allowFullMode: boolean) {
+	const modeSchema = allowFullMode
+		? StringEnum(["read", "full", "none"] as const, {
+			description: '"read" (default): questions about the codebase — review, analysis, explain. "none": general knowledge only (no file access). "full": allows writing and bash execution (requires user approval unless pre-authorized).',
+		})
+		: StringEnum(["read", "none"] as const, {
+			description: '"read" (default): questions about the codebase — review, analysis, explain. "none": general knowledge only (no file access).',
+		});
+	return Type.Object({
+		prompt: Type.String({ description: "The question or task for Claude Code. By default Claude sees the recorded conversation history. Don't research up front, let Claude explore." }),
+		mode: Type.Optional(modeSchema),
+		model: Type.Optional(Type.String({ description: 'Claude model (e.g. "opus", "sonnet", "haiku", or full ID). Defaults to "opus".' })),
+		thinking: Type.Optional(StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, { description: "Thinking effort level. Omit to use Claude Code's default." })),
+		isolated: Type.Optional(Type.Boolean({ description: "When true, Claude sees only this prompt (clean session). When false (default), Claude sees the recorded conversation history." })),
+	});
+}
 
 const ASKCLAUDE_DESCRIPTION = "Delegate to Claude Code for a second opinion or analysis (code review, architecture questions, debugging theories), or to autonomously handle a task. "
 	+ "Defaults to read-only mode — use full mode when the user wants to delegate a task that requires changes. Prefer to handle straightforward tasks yourself. "
@@ -235,6 +242,12 @@ export const __test = {
 
 export default function (pi: ExtensionAPI) {
 	const provider = loadProviderSettings();
+	const askClaudeSettings = loadAskClaudeSettings();
+	const allowFullMode = askClaudeSettings.allowFullMode !== false;
+	const confirmFullMode = askClaudeSettings.confirmFullMode !== false;
+	const description = allowFullMode
+		? ASKCLAUDE_DESCRIPTION
+		: "Delegate to Claude Code for a second opinion or analysis (code review, architecture questions, debugging theories) in read-only or general-knowledge mode. Prefer to handle straightforward tasks yourself. Not available when the active provider is claude-bridge.";
 	// Per factory call, so each pi session keeps its own. Every run fires
 	// before_agent_start before any tool executes, so it is current when used.
 	// The options object, not its skills: later handlers can still replace them.
@@ -246,8 +259,8 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "AskClaude",
 		label: "Ask Claude Code",
-		description: ASKCLAUDE_DESCRIPTION,
-		parameters: askClaudeParams,
+		description,
+		parameters: makeAskClaudeParams(allowFullMode),
 		renderCall(args, theme) {
 			let text = theme.fg("mdLink", theme.bold("AskClaude "));
 			const tags = callTags(args);
@@ -297,7 +310,39 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
-			const mode = params.mode ?? "read";
+			const mode = (params.mode ?? "read") as AskClaudeMode;
+			if (mode === "full") {
+				if (!allowFullMode) {
+					debug("askClaude: blocked full mode (disabled by askClaude.allowFullMode=false)");
+					return {
+						content: [{ type: "text" as const, text: 'Error: AskClaude full mode is disabled by "askClaude.allowFullMode": false in claude-bridge.json.' }],
+						details: { prompt: params.prompt, error: true },
+					};
+				}
+				if (confirmFullMode) {
+					if (ctx.hasUI === false || typeof ctx.ui?.confirm !== "function") {
+						debug("askClaude: blocked full mode (no interactive confirmation UI)");
+						return {
+							content: [{ type: "text" as const, text: 'Error: AskClaude full mode requires interactive user confirmation. Set "askClaude": { "confirmFullMode": false } in ~/.pi/agent/claude-bridge.json to allow unattended full-mode calls.' }],
+							details: { prompt: params.prompt, error: true },
+						};
+					}
+					const { lines, truncated } = preview(params.prompt);
+					const promptSummary = `${lines.join("\n")}${truncated ? "\n…" : ""}`;
+					const approved = await ctx.ui.confirm(
+						"Allow AskClaude full mode (write & bash)?",
+						`Claude Code will run with bypassPermissions (outside pi's tool hooks and sandboxes) in:\n${ctx.cwd}\n\nDelegated prompt:\n${promptSummary}`,
+						signal ? { signal } : undefined,
+					);
+					if (!approved) {
+						debug("askClaude: user denied full mode confirmation");
+						return {
+							content: [{ type: "text" as const, text: "Error: AskClaude full mode was denied by the user." }],
+							details: { prompt: params.prompt, error: true },
+						};
+					}
+				}
+			}
 			const isolated = params.isolated ?? false;
 			const toolCalls = new Map<string, ToolCallState>();
 			const start = Date.now();
