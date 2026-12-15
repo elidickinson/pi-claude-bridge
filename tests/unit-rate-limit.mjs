@@ -378,6 +378,27 @@ describe("provider.stopAtPlanLimit", () => {
 		assert.match(refused.errorMessage, /stopAtPlanLimit/);
 	});
 
+	it("a fresh process refuses from its first request when another one saved the used-up window", async () => {
+		__test.setProviderSettings({ stopAtPlanLimit: true });
+		__test.setPiUI({ notify: () => {} });
+		await run([served(inAnHour()), afterIt]); // one process sees Extra Usage serving the window and saves it
+		__test.forgetPlanLimitInMemory(); // a new process: the saved file stays, nothing in memory
+		const refused = await nextCall();
+		assert.equal(refused?.stopReason, "error", "refused before any request was sent");
+		assert.match(refused.errorMessage, /stopAtPlanLimit/);
+	});
+
+	it("a saved window that has already reset doesn't block a fresh process", async () => {
+		const { writeFileSync, mkdirSync } = await import("node:fs");
+		const { join } = await import("node:path");
+		const dir = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "plan-limit.json"), JSON.stringify({ info: { rateLimitType: "five_hour" }, until: Date.now() - 1000 }));
+		__test.setProviderSettings({ stopAtPlanLimit: true });
+		const refusedOrStarted = await Promise.race([nextCall().then((e) => e?.errorMessage ?? ""), new Promise((r) => setTimeout(() => r("started"), 200))]);
+		assert.doesNotMatch(String(refusedOrStarted), /stopAtPlanLimit/);
+	});
+
 	it("lets requests through again once the window has reset", async () => {
 		__test.setProviderSettings({ stopAtPlanLimit: true });
 		__test.setPiUI({ notify: () => {} });

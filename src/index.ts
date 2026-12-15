@@ -1,12 +1,12 @@
 import { createAssistantMessageEventStream, ToolCallArgumentsStream, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type TextContent, type Tool, type UserMessage } from "@earendil-works/pi-ai";
 import { getModels, registerApiProvider } from "@earendil-works/pi-ai/compat";
-import { isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { query, type EffortLevel, type SDKMessage, type SettingSource, type ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { createSession, deleteSession, getSessionPath, type AssistantRecord } from "cc-session-io";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
-import { dirname } from "path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
+import { dirname, join, resolve } from "path";
 import { PROVIDER_ID, messageContentToText } from "./convert.js";
 import { QueryProcess } from "./query-process.js";
 import { readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
@@ -55,13 +55,41 @@ let providerSettings: NonNullable<Config["provider"]> = {};
 let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false };
 
 /** With provider.stopAtPlanLimit: the used-up plan window, and until when requests are refused rather
- *  than billed to Extra Usage. Process-wide, like the plan itself. */
+ *  than billed to Extra Usage. Saved to a file too, because the plan is account-wide: a new pi process
+ *  (a subagent, a restart) refuses from its first request instead of finding out by billing one. */
 let planLimit: { info: { rateLimitType?: string; resetsAt?: number }; until: number } | undefined;
+/** One file per Claude login directory, like the plan's own windows. */
+function planLimitFile(): string {
+	const dir = process.env.CLAUDE_CONFIG_DIR;
+	const suffix = dir ? `-${createHash("sha256").update(resolve(dir)).digest("hex").slice(0, 12)}` : "";
+	return join(getAgentDir(), "claude-bridge", `plan-limit${suffix}.json`);
+}
+function savePlanLimit() {
+	try {
+		const file = planLimitFile();
+		mkdirSync(dirname(file), { recursive: true });
+		const tmp = `${file}.${process.pid}.tmp`;
+		writeFileSync(tmp, JSON.stringify(planLimit));
+		renameSync(tmp, file);
+	} catch (e) {
+		debug(`plan limit: could not save: ${e instanceof Error ? e.message : e}`);
+	}
+}
+function loadPlanLimit() {
+	try {
+		const file = planLimitFile();
+		if (!existsSync(file)) return;
+		const saved = JSON.parse(readFileSync(file, "utf8"));
+		if (typeof saved?.until === "number" && saved.until > Date.now()) planLimit = saved;
+	} catch {}
+}
 /** A rejection with no reset time: refuse for this long, then let one request find out. */
 const PLAN_LIMIT_PROBE_MS = 5 * 60_000;
 
 function planLimitFailure(model: { id: string }): string | undefined {
-	if (!providerSettings.stopAtPlanLimit || !planLimit || extraUsageByChoice(model, longContextSettings)) return undefined;
+	if (!providerSettings.stopAtPlanLimit || extraUsageByChoice(model, longContextSettings)) return undefined;
+	if (!planLimit) loadPlanLimit();
+	if (!planLimit) return undefined;
 	if (Date.now() >= planLimit.until) {
 		planLimit = undefined;
 		return undefined;
@@ -775,6 +803,11 @@ export const __test = {
 	resetRateLimitWarn() {
 		rateLimitWarnings.clear();
 		warnedUnplannedOverage = false;
+		planLimit = undefined;
+		try { unlinkSync(planLimitFile()); } catch {}
+	},
+	/** A new process: the saved plan limit stays, the in-memory one is gone. */
+	forgetPlanLimitInMemory() {
 		planLimit = undefined;
 	},
 	setProviderSettings(settings: NonNullable<Config["provider"]>) {
@@ -1614,6 +1647,7 @@ async function consumeQuery(
 				// Extra Usage is serving the used-up window: end the query here so nothing more
 				// is billed there, and refuse new requests until the window resets.
 				planLimit = { info, until: info.resetsAt ? info.resetsAt * 1000 : Date.now() + PLAN_LIMIT_PROBE_MS };
+				savePlanLimit();
 				const stopped = describeRateLimitFailure(info, PLAN_LIMIT_STOP);
 				if (queryCtx.turnOutput && queryCtx.currentPiStream) {
 					queryCtx.turnOutput.stopReason = "error";
