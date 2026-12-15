@@ -3,7 +3,7 @@ import { getModels, registerApiProvider } from "@earendil-works/pi-ai/compat";
 import { isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { query, type EffortLevel, type SDKMessage, type SettingSource, type ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
-import { createSession, deleteSession, getSessionPath } from "cc-session-io";
+import { createSession, deleteSession, getSessionPath, type AssistantRecord } from "cc-session-io";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname } from "path";
@@ -15,8 +15,8 @@ import { applyLongContext, buildModels, claudeCodeModelId, extraUsageByChoice, t
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
-import { digestMessage, digestMessages } from "./message-digests.js";
-import { compareHistory, copyRecording, importHistory, LiveRecording, type Recording, type SessionState } from "./session-sync.js";
+import { digestMessage } from "./message-digests.js";
+import { compareHistory, copyRecording, importHistory, LiveRecording, visibleReply, type Recording, type SessionState } from "./session-sync.js";
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
@@ -615,7 +615,7 @@ function syncSharedSession(
 	const before = state;
 	const history = nonSystemMessages(messages);
 	const priors = history.slice(0, turnStart(history));
-	const compared = state ? compareHistory(digestMessages(priors), state) : { commonPrefix: 0, cutCount: 0, equal: false };
+	const compared = state ? compareHistory(priors, state) : { commonPrefix: 0, cutCount: 0, equal: false };
 	let missingFile = false;
 	if (state) {
 		try { statSync(getSessionPath(state.ccSessionId, state.cwd, process.env.CLAUDE_CONFIG_DIR)); }
@@ -631,18 +631,26 @@ function syncSharedSession(
 	const cwdChanged = Boolean(state && safeRealpath(state.cwd) !== safeRealpath(cwd));
 	const promptChanged = Boolean(state && state.promptDigest !== promptDigest);
 	if (promptChanged) debug(`sync: system prompt changed; importing pi history ${sessionTag(piSessionId)}`);
+	const lastPrior = inlinePrompt === undefined ? undefined : [...priors].reverse().find((m) => m.role !== "assistant" || visibleReply(m.content));
+	const mayInline = lastPrior !== undefined && lastPrior.role !== "assistant";
+	// A stdin resume after a recorded hidden reply would replay CC's retry prompt.
+	let stdinAfterHiddenReply = false;
+	if (state && compared.equal && !mayInline) {
+		let recordedTail = priors.length - 1;
+		while (recordedTail >= 0 && state.uuids[recordedTail] === null) recordedTail--;
+		const priorTail = priors[recordedTail];
+		stdinAfterHiddenReply = priorTail?.role === "assistant" && !visibleReply(priorTail.content);
+	}
 	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
 		: cwdChanged ? 5
-		: compared.equal && !state.dirtyTail ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
-	const lastPrior = inlinePrompt === undefined ? undefined : [...priors].reverse().find((m) => m.role !== "assistant" || m.content.length > 0);
-	const mayInline = lastPrior !== undefined && lastPrior.role !== "assistant";
+		: compared.equal && !state.dirtyTail && !stdinAfterHiddenReply ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
 	// An inline prompt needs a fresh file: reuse may include a later CC reply,
 	// and a fork's resumeSessionAt suppresses interrupted-prompt resume (#274).
 	const writeInlinePrefix = mayInline && (row === 4 || row === 6);
 	if (writeInlinePrefix) row = compared.cutCount ? 7 : 5;
 	const reason = writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
 		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
-		: row === 4 ? "equal-digests" : state.dirtyTail && compared.equal ? "dirty-tail" : "history-difference";
+		: row === 4 ? "equal-digests" : compared.equal ? (state.dirtyTail ? "dirty-tail" : "stdin-after-hidden-reply") : "history-difference";
 	const decision = (path: string, after: string) => {
 		traceStrict("decision", {
 			callId: traceCallId, piSessionId: piSessionId ?? null, row, path, reason,
@@ -686,7 +694,7 @@ function syncSharedSession(
 	// result. Decide from the records CC will read, not the last pi message.
 	let inlinePromptUuid: string | undefined;
 	if (mayInline) {
-		const tail = [...prefix, ...session.records].reverse().find((r) => r.type === "user" || r.type === "assistant");
+		const tail = [...prefix, ...session.records].reverse().find((r) => r.type === "user" || (r.type === "assistant" && visibleReply((r as AssistantRecord).message.content)));
 		if (tail?.type === "user") inlinePromptUuid = session.addUserMessage(inlinePrompt);
 	}
 	if (!parentUuid) session.save();
@@ -746,6 +754,10 @@ export const __test = {
 	},
 	resetAskClaudeWarning() {
 		askClaudeWarningShown = false;
+	},
+	resetRateLimitWarn() {
+		rateLimitWarnings.clear();
+		warnedUnplannedOverage = false;
 	},
 	toBridgeContext,
 	isolatedStreamFn,
@@ -829,6 +841,10 @@ const activeQueryContexts = new Set<QueryContext>();
 // Whoever had the old askClaude setting on lost the tool on upgrade. Warned at most once
 // per module instance, which pi's per-session reruns of the factory below share.
 let askClaudeWarningShown = false;
+
+// Share notice dedupe across queries and sessions, but track each plan window separately.
+const rateLimitWarnings = new Map<string | undefined, { resetsAt?: number; step: number; threshold?: number }>();
+let warnedUnplannedOverage = false;
 
 /** Close every query a shutting-down pi session still holds, keeping its progress
  *  for a later resume. Scoped to that session: subagents run in the parent's
@@ -1078,7 +1094,7 @@ function recordAssistantEmission(c: QueryContext): void {
 		const digest = digestMessage(output);
 		const toolCalls = output.content.filter((b) => b.type === "toolCall").map((b) => b.id);
 		const ids = c.turnAssistantIds.length ? [...c.turnAssistantIds] : [id];
-		step.emitted = { digest, index: c.recording.assistant(digest, toolCalls, undefined, output.content.length > 0), template: { ...output, content: [] }, ids };
+		step.emitted = { digest, index: c.recording.assistant(digest, toolCalls, undefined, output.content.length > 0, !visibleReply(output.content)), template: { ...output, content: [] }, ids };
 		for (const apiId of ids) {
 			const part = c.assistantSteps.get(apiId);
 			if (part) part.emitted = step.emitted;
@@ -1561,7 +1577,7 @@ async function consumeQuery(
 			}
 		}
 		if (message.type === "rate_limit_event") {
-			const info = (message as any).rate_limit_info;
+			const info = message.rate_limit_info;
 			debug("consumeQuery: rate_limit_event", JSON.stringify(info).slice(0, 300));
 			if (info) queryCtx.heldRateLimit = info;
 			await reportHeldRateLimit(queryCtx, model);
@@ -1569,38 +1585,31 @@ async function consumeQuery(
 			// CC sets isUsingOverage only when a rejected plan window is served from Extra
 			// Usage; overageInUse alone means the request was billed there anyway.
 			if (info?.overageInUse === true && info.status !== "rejected" && info.isUsingOverage !== true
-				&& !extraUsageByChoice(model, longContextSettings) && !queryCtx.warnedUnplannedOverage) {
-				queryCtx.warnedUnplannedOverage = true;
+				&& !extraUsageByChoice(model, longContextSettings) && !warnedUnplannedOverage) {
+				warnedUnplannedOverage = true;
 				piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
 			}
 			if (info?.status === "rejected") {
 				// Held so the failure Claude Code sends next can be named as a rate limit.
 				queryCtx.rateLimitRejection = info;
-				// The "rate limit reached" notice below supersedes warnings; re-arm so the next
-				// window's warnings fire even if it opens straight into allowed_warning.
-				queryCtx.lastRateLimitWarnStep = null;
-				queryCtx.lastRateLimitWarnThreshold = undefined;
 				// resetsAt is Unix seconds, not milliseconds.
 				const resetsAt = info.resetsAt ? new Date(info.resetsAt * 1000).toLocaleTimeString() : undefined;
 				// isUsingOverage: the plan limit is hit but Extra Usage is serving (and billing) requests.
 				piUI?.notify(info.isUsingOverage
 					? `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — requests are now billed to Extra Usage${resetsAt ? ` until ${resetsAt}` : ""}`
 					: `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — resets at ${resetsAt ?? "unknown"}`, "warning");
-			} else if (info?.status === "allowed") {
-				// Back under the threshold (window reset) — re-arm the warning dedupe.
-				queryCtx.lastRateLimitWarnStep = null;
-				queryCtx.lastRateLimitWarnThreshold = undefined;
 			} else if (info?.status === "allowed_warning") {
-				// utilization is a fraction (0..1); allowed_warning fires once it crosses surpassedThreshold.
+				const { rateLimitType, resetsAt, surpassedThreshold: threshold } = info;
+				const previous = rateLimitWarnings.get(rateLimitType);
 				const percent = Math.round((info.utilization ?? 0) * 100);
-				// The SDK emits one event per request, so only re-notify when the level
-				// rises past a new 5% step or the threshold changes.
 				const step = Math.floor(percent / 5);
-				const rose = queryCtx.lastRateLimitWarnStep === null || step > queryCtx.lastRateLimitWarnStep;
-				if (rose || info.surpassedThreshold !== queryCtx.lastRateLimitWarnThreshold) {
-					queryCtx.lastRateLimitWarnStep = step;
-					queryCtx.lastRateLimitWarnThreshold = info.surpassedThreshold;
-					piUI?.notify(`Claude rate limit warning: ${percent}% used (${info.rateLimitType ?? ""})`, "warning");
+				// A warning can omit its reset time; keep the last known time for that limit.
+				const rolledOver = resetsAt !== undefined && previous?.resetsAt !== undefined && resetsAt !== previous.resetsAt;
+				if (!previous || rolledOver || step > previous.step || threshold !== previous.threshold) {
+					rateLimitWarnings.set(rateLimitType, { resetsAt: resetsAt ?? previous?.resetsAt, step, threshold });
+					piUI?.notify(`Claude rate limit warning: ${percent}% used (${rateLimitType ?? ""})`, "warning");
+				} else {
+					previous.resetsAt ??= resetsAt;
 				}
 			}
 			continue;
@@ -2091,6 +2100,18 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		const thinking = thinkingForReasoning(model, options?.reasoning);
 
 		const extraArgs: Record<string, string | null> = { "replay-user-messages": null };
+		// An inline resume starts during CC's startup, and can reach the API before CC
+		// reads the SDK's initialize, which registers pi's tools (#306). This flag makes
+		// CC read initialize first. The SDK only adds it itself when neither a custom
+		// spawn nor an executable is set, and we set both.
+		// This works because initialize already lists pi's tools: the SDK asks our MCP
+		// server for them and waits up to 250ms. Our tools/list handler answers
+		// synchronously, so it always makes it. If the handler ever becomes async, or
+		// CLAUDE_AGENT_SDK_DISABLE_MCP_MANIFESTS=1 is set in pi's environment, CC fetches
+		// the tools later and an inline resume can again start without them. Declaring
+		// the server up front fixed that in a probe on CC 2.1.321:
+		// --mcp-config '{"mcpServers":{"custom-tools":{"type":"sdk","name":"custom-tools"}}}'
+		if (inlinePromptUuid) extraArgs["await-initialize"] = null;
 		// Opus 4.7 defaults thinking.display to "omitted" (empty thinking text in stream).
 		// Force summarized so thinking_delta events arrive. See anthropics/claude-agent-sdk-python#830.
 		if (effort) extraArgs["thinking-display"] = "summarized";

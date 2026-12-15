@@ -1193,3 +1193,86 @@ test("resuming an inline prompt after a tool result preserves images without a s
 		rmSync(cwd, { recursive: true, force: true });
 	}
 });
+
+test("an inline resume under a custom spawn needs --await-initialize to keep SDK MCP tools (#306)", { timeout: 30_000 }, async () => {
+	// A custom spawn stops the SDK adding --await-initialize itself. An inline
+	// resume then starts during CC's startup and can reach the API before CC reads
+	// the SDK's initialize. Without the flag, stdin is held until CC's first
+	// request, so the race loses however slowly CC starts. With it, CC can't
+	// dispatch before initialize, so stdin is released after 1s.
+	const marker = "SYSTEM-MARKER-306";
+	const cwd = mkdtempSync(join(tmpdir(), "cc-inline-306-contract-"));
+	async function run(awaitInitialize) {
+		const requests = [];
+		const api = await stubApi(requests);
+		const session = createSession({ projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR, model: MODEL });
+		let q, finish, gate, watchdog, stalled = false;
+		try {
+			session.addUserMessage("Read marker.");
+			session.addAssistantMessage([{ type: "tool_use", id: "toolu_306", name: "mcp__custom-tools__probe", input: {} }]);
+			session.addToolResultBlocks([{ type: "tool_result", tool_use_id: "toolu_306", content: "MARKER_OK" }]);
+			session.addUserMessage("INLINE-PROMPT-306");
+			session.save();
+
+			const done = new Promise((resolve) => { finish = resolve; });
+			async function* input() { await done; }
+			q = query({
+				prompt: input(),
+				options: providerOptions({
+					cwd, resume: session.sessionId, maxTurns: 1,
+					systemPrompt: { type: "preset", preset: "claude_code", append: marker },
+					mcpServers: toolServer([noArgTool("probe")], []),
+					spawnClaudeCodeProcess({ command, args, cwd: childCwd, env, signal }) {
+						const child = spawn(command, args, { cwd: childCwd, env, signal, stdio: ["pipe", "pipe", "pipe"] });
+						const write = child.stdin.write.bind(child.stdin), held = [], start = Date.now();
+						child.stdin.write = (...chunk) => (held.push(chunk), true);
+						gate = setInterval(() => {
+							if (awaitInitialize ? Date.now() - start < 1000 : !requests.length) return;
+							clearInterval(gate);
+							child.stdin.write = write;
+							for (const chunk of held) write(...chunk);
+						}, 10);
+						return child;
+					},
+					extraArgs: { "strict-mcp-config": null, ...(awaitInitialize ? { "await-initialize": null } : {}) },
+					env: {
+						...process.env,
+						ANTHROPIC_BASE_URL: api.url,
+						ENABLE_CLAUDEAI_MCP_SERVERS: "0",
+						DISABLE_AUTO_COMPACT: "1",
+						CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+						CLAUDE_CODE_RESUME_INTERRUPTED_TURN: "1",
+						CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0",
+					},
+				}),
+			});
+			watchdog = setTimeout(() => { stalled = true; q.close(); }, 10_000);
+			try {
+				for await (const msg of q) if (msg.type === "result") finish();
+			} catch (error) {
+				if (!stalled) throw error;
+			}
+			assert.ok(!stalled, `CC did not reach the API within 10s${awaitInitialize ? "" : " with stdin held; if it now reads initialize before an inline resume, --await-initialize may be unnecessary"}`);
+			assert.equal(requests.length, 1);
+			assert.ok(JSON.stringify(requests[0].messages).includes("INLINE-PROMPT-306"), "CC did not resume the inline prompt");
+			return { body: requests[0], disk: readFileSync(session.jsonlPath, "utf8") };
+		} finally {
+			clearInterval(gate);
+			clearTimeout(watchdog);
+			finish?.();
+			q?.close();
+			api.close();
+			deleteSession(session.sessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
+		}
+	}
+	const hasProbe = (body) => (body.tools ?? []).some((t) => t.name === "mcp__custom-tools__probe");
+	try {
+		assert.ok(!hasProbe((await run(false)).body), "CC now reads initialize before an inline resume; --await-initialize may be unnecessary");
+		const { body, disk } = await run(true);
+		assert.ok(hasProbe(body), "--await-initialize did not keep the SDK MCP tools");
+		assert.ok(JSON.stringify(body.system).includes(marker), "--await-initialize did not keep the appended system prompt");
+		assert.ok(!JSON.stringify(body.messages).includes("No response requested.") && !disk.includes("No response requested."), "Claude Code inserted a synthetic reply (#274)");
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});

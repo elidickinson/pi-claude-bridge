@@ -4,6 +4,14 @@
 
 - **Add: `provider.waitForUsageReset` waits out a subscription limit** — Off by default. When on, a turn that fails on a subscription limit is retried after the limit resets, as Claude Code's own auto-continue does.
 
+## 0.13.3 — 2026-12-09
+
+- **Fix: the turn after an abort no longer starts without pi's tools (#306)** — After an aborted tool call, a restart or a compaction, Claude Code could send the next prompt before registering pi's tools, so the model couldn't call any. Thanks @Zikoat and @Termina1.
+- **Fix: resume cleanly after a thinking-only reply (#305)** — The next prompt no longer fails or replays Claude Code's hidden retry prompt or filler reply, even in older sessions. Thanks @Termina1.
+- **Fix: no stuck `Session boundary … is absent from the transcript` errors (#290)** — After Claude Code retried an empty stream without streaming, the bridge could save an id missing from its transcript and fail every later turn; sessions already stuck recover. Thanks @MataM15 and @noahreese-dev.
+- **Fix: rate limit warnings no longer repeat on every message (#315)** — Each quota window warns at new 5% steps and starts fresh at reset; the Extra Usage warning shows once per pi process. Thanks @Max-Tayne.
+- **Fix: no `<total_tokens>` countdown reminders** — On Haiku 5.5, Sonnet 4.6 and older models, Claude Code no longer adds a made-up "tokens left" budget after every prompt and tool result.
+
 ## 0.13.2 — 2026-11-30
 
 - **Fix: no multi-second delay before each query on Linux (#287)** — To work around an issue in the upstream Agent SDK, the bridge now finds Claude Code's bundled binary itself and memoizes it. Thanks @MiguezPablo.

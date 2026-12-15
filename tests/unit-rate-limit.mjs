@@ -100,6 +100,8 @@ describe("rateLimitResponse", () => {
 });
 
 describe("consumeQuery forwarding rate_limit_event", () => {
+	afterEach(() => __test.resetRateLimitWarn());
+
 	async function replay(messages, onResponse) {
 		const c = new QueryContext();
 		c.currentPiStream = { push: () => {}, end: () => {} };
@@ -133,7 +135,9 @@ describe("consumeQuery forwarding rate_limit_event", () => {
 		const notices = [];
 		__test.setPiUI({ notify: (message) => notices.push(message) });
 		try {
-			await replay([plan, billed, billed, exhausted], () => {});
+			// Two queries: the warning is once per process, not per query (#315).
+			await replay([plan, billed], () => {});
+			await replay([billed, exhausted], () => {});
 		} finally {
 			__test.setPiUI(null);
 		}
@@ -141,6 +145,45 @@ describe("consumeQuery forwarding rate_limit_event", () => {
 		const warnings = notices.filter((n) => n.includes("third-party app"));
 		assert.equal(warnings.length, 1, notices.join("\n"));
 		assert.match(warnings[0], /billed to Extra Usage/);
+	});
+
+	it("warns about plan usage again only past a new 5% step, across queries (#315)", async () => {
+		const warning = (utilization) => ({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", rateLimitType: "five_hour", surpassedThreshold: 0.75, utilization } });
+		const notices = [];
+		__test.setPiUI({ notify: (message) => notices.push(message) });
+		try {
+			for (const utilization of [0.8, 0.81, 0.86]) await replay([warning(utilization)], () => {});
+		} finally {
+			__test.setPiUI(null);
+		}
+
+		assert.deepEqual(notices, ["Claude rate limit warning: 80% used (five_hour)", "Claude rate limit warning: 86% used (five_hour)"]);
+	});
+
+	it("dedupes each limit independently and warns again after its reset", async () => {
+		const event = (rate_limit_info) => ({ type: "rate_limit_event", rate_limit_info });
+		const warning = (rateLimitType, utilization, resetsAt) => event({ status: "allowed_warning", rateLimitType, utilization, resetsAt, surpassedThreshold: 0.75 });
+		const weeklyReset = 1791925800;
+		const fiveHour = warning("five_hour", 0.88, 1791580200);
+		const notices = [];
+		__test.setPiUI({ notify: (message) => notices.push(message) });
+		try {
+			await replay([fiveHour, warning("seven_day", 0.85, weeklyReset), fiveHour], () => {});
+			await replay([
+				event({ status: "allowed", rateLimitType: "five_hour" }),
+				warning("seven_day", 0.86),
+				warning("seven_day", 0.86, weeklyReset),
+				warning("seven_day", 0.80, weeklyReset + 7 * 86400),
+			], () => {});
+		} finally {
+			__test.setPiUI(null);
+		}
+
+		assert.deepEqual(notices, [
+			"Claude rate limit warning: 88% used (five_hour)",
+			"Claude rate limit warning: 85% used (seven_day)",
+			"Claude rate limit warning: 80% used (seven_day)",
+		]);
 	});
 
 	it("keeps the parent session's UI across a headless subagent session_start", async () => {

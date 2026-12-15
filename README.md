@@ -154,15 +154,31 @@ Requires the following in `~/.pi/agent/subagents.json`: `{"promptInheritance": {
 
 ## Known issues
 
-### Edits far back in history can still cost cache
+### Faster 5-hour quota burn (claude-code#97074)
 
-The unchanged prefix is retained, but Anthropic's cache lookup has a limited lookback. A long rewritten suffix can prevent reuse of an earlier cache entry.
+Claude traffic tagged as coming from the Agent SDK reportedly drains the 5-hour quota ~2× faster per token than interactive Claude Code ([anthropics/claude-code#97074](https://github.com/anthropics/claude-code/issues/97074)).
+
+Workaround: add `"CLAUDE_CODE_ENTRYPOINT": "pi-claude-bridge"` to `~/.pi/agent/auth.json` (see [Environment variables](#environment-variables)):
+
+```json
+{
+  "claude-bridge": {
+    "type": "api_key",
+    "key": "not-used",
+    "env": {
+      "CLAUDE_CODE_ENTRYPOINT": "pi-claude-bridge"
+    }
+  }
+}
+```
+
+Risk: Anthropic hasn't said whether this weighting is intentional or whether overriding `CLAUDE_CODE_ENTRYPOINT` is allowed, so the bridge doesn't do it automatically.
 
 ### File snapshots in rewritten history can be lost
 
 Native records before the matching point keep their attachments. A rewritten suffix carries `@file` expansions, but not snapshots Claude Code recorded after editing files; the tool calls and results remain in pi's history.
 
-### Changed instructions cost a cache miss
+### Changed instructions cost a cache miss (#310)
 
 When project context (AGENTS.md/CLAUDE.md), skills, or extension-written instructions change (for example, after an edit and `/reload`), the next turn imports the conversation into a new Claude Code session so the model sees them. That turn re-sends the conversation uncached and drops earlier thinking. An extension that rewrites its system prompt section every turn pays this on every turn. Because the bridge digests pi's whole prompt, a tool-set or rules change that pi renders into it (such as toggling plan mode) triggers the same full import.
 

@@ -44,13 +44,26 @@ export function copyRecording(recorded: Recording = { digests: [], uuids: [], cu
 	return { digests: [...recorded.digests], uuids: [...recorded.uuids], cuttable: [...recorded.cuttable] };
 }
 
-export function compareHistory(priors: string[], recorded: Recording): { commonPrefix: number; cutCount: number; equal: boolean } {
+export function compareHistory(priors: readonly PiMessage[], recorded: Recording): { commonPrefix: number; cutCount: number; equal: boolean } {
 	validateRecording(recorded);
+	const digests = digestMessages(priors);
 	let commonPrefix = 0;
-	while (commonPrefix < priors.length && priors[commonPrefix] === recorded.digests[commonPrefix]) commonPrefix++;
+	while (commonPrefix < digests.length && digests[commonPrefix] === recorded.digests[commonPrefix]) commonPrefix++;
+	// A saved recording can mark a thinking-only reply cuttable even though CC drops it on load.
 	let cutCount = commonPrefix;
-	while (cutCount && !recorded.cuttable[cutCount - 1]) cutCount--;
+	while (cutCount) {
+		const prior = priors[cutCount - 1];
+		if (recorded.cuttable[cutCount - 1] && (prior.role !== "assistant" || visibleReply(prior.content))) break;
+		cutCount--;
+	}
 	return { commonPrefix, cutCount, equal: commonPrefix === priors.length && commonPrefix === recorded.digests.length };
+}
+
+/** Claude Code drops an assistant reply with no visible text and no tool call
+ * when it loads a transcript, so the bridge never cuts or resumes at one.
+ * Takes pi's blocks (`toolCall`) or Claude Code's (`tool_use`). */
+export function visibleReply(blocks: readonly { type: string; text?: string }[]): boolean {
+	return blocks.some((b) => (b.type === "text" && !!b.text?.trim()) || b.type === "toolCall" || b.type === "tool_use");
 }
 
 function updatePendingTools(pending: Set<string>, message: PiMessage): void {
@@ -66,11 +79,11 @@ export function importHistory(session: Session, messages: PiMessage[], names?: M
 	const converted = convertPiMessages(messages, names, results);
 	const repaired = repairWithOrigin(converted.anthropicMessages);
 	const placed = placeCarriedAttachments(carried, repaired.messages);
-	const writes: { uuid: string; sources: number[]; pending: number }[] = [];
+	const writes: { uuid: string; sources: number[]; pending: number; invisible: boolean }[] = [];
 	const direct = new Set<number>();
 	const pending = new Set<string>();
 	let previousSources: number[] = [];
-	const emit = (uuid: string, sources: number[]) => writes.push({ uuid, sources, pending: pending.size });
+	const emit = (uuid: string, sources: number[], invisible = false) => writes.push({ uuid, sources, pending: pending.size, invisible });
 	for (const [i, message] of repaired.messages.entries()) {
 		const origin = repaired.origin[i];
 		const sources = origin === null ? previousSources : converted.origins[origin].filter((index) => {
@@ -81,7 +94,7 @@ export function importHistory(session: Session, messages: PiMessage[], names?: M
 		if (message.role === "assistant") {
 			const blocks: ContentBlock[] = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
 			for (const block of blocks) if (block.type === "tool_use") pending.add(block.id);
-			emit(session.addAssistantMessage(blocks), sources);
+			emit(session.addAssistantMessage(blocks), sources, !visibleReply(blocks));
 		} else if (typeof message.content === "string") {
 			emit(session.addUserMessage(message.content), sources);
 		} else {
@@ -107,7 +120,7 @@ export function importHistory(session: Session, messages: PiMessage[], names?: M
 		for (let j = 0; j < writes.length; j++) if (writes[j].sources.includes(i)) boundary = Math.max(boundary, j);
 		const real = direct.has(i) && boundary >= 0;
 		recorded.uuids.push(real ? writes[boundary].uuid : null);
-		recorded.cuttable.push(real && piPending.size === 0 && writes[boundary].pending === 0 && !writes.slice(0, boundary + 1).some((w) => w.sources.some((index) => index > i)));
+		recorded.cuttable.push(real && !writes[boundary].invisible && piPending.size === 0 && writes[boundary].pending === 0 && !writes.slice(0, boundary + 1).some((w) => w.sources.some((index) => index > i)));
 	}
 	validateRecording(recorded);
 	return recorded;
@@ -201,9 +214,9 @@ export class LiveRecording {
 		this.flush();
 		return true;
 	}
-	assistant(digest: string, toolCalls: string[], uuid?: string, resetTools = true): number {
+	assistant(digest: string, toolCalls: string[], uuid?: string, resetTools = true, nonCuttable = false): number {
 		const index = this.nextIndex++;
-		this.slots.set(index, { digest, uuid, toolCalls, assistant: true, resetTools });
+		this.slots.set(index, { digest, uuid, toolCalls, assistant: true, resetTools, nonCuttable });
 		this.flush();
 		return index;
 	}
