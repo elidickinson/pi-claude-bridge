@@ -106,4 +106,60 @@ describe("non-streaming fallback after a stalled stream", () => {
 
 		assert.deepStrictEqual(c.turnOutput.content.map((b) => b.text), ["hi"]);
 	});
+
+	it("does not deadlock when a non-streaming fallback emits parallel tool calls after the first closed pi's stream", async () => {
+		const c = makeCtx();
+		const bashTool = {
+			name: "bash",
+			description: "Run bash",
+			parameters: { type: "object", properties: { command: { type: "string" } } },
+		};
+		const servers = __test.buildMcpServers([bashTool], c);
+		assert.ok(servers);
+
+		// Simulate CC dispatching tools/call for toolu_b BEFORE the second assistant message arrives
+		// and tools/call for toolu_c AFTER the third assistant message arrives.
+		const parallelFallback = [
+			{ type: "tool_use", name: "mcp__custom-tools__bash", id: "toolu_a", input: { command: "echo a" } },
+			{ type: "tool_use", name: "mcp__custom-tools__bash", id: "toolu_b", input: { command: "echo b" } },
+			{ type: "tool_use", name: "mcp__custom-tools__bash", id: "toolu_c", input: { command: "echo c" } },
+		].map((block, i) => ({
+			type: "assistant",
+			parent_tool_use_id: null,
+			uuid: `msg_par-${i}`,
+			message: { id: "msg_par", content: [block] },
+		}));
+
+		// Pre-park toolu_b in pendingToolCalls to test the handler-before-message race
+		let earlyResolved = null;
+		const earlyPromise = new Promise((resolve) => {
+			c.pendingToolCalls.set("toolu_b", { toolName: "bash", resolve });
+		}).then((res) => { earlyResolved = res; return res; });
+
+		await consume(c, [...stalledStream("msg_dead"), ...parallelFallback]);
+
+		// Pi received toolu_a and ended the stream cleanly
+		assert.deepStrictEqual(c.turnToolCallIds, ["toolu_a"]);
+		assert.strictEqual(c.currentPiStream, null);
+
+		// Pre-parked toolu_b was immediately resolved with an error instead of hanging forever
+		const resB = await earlyPromise;
+		assert.strictEqual(resB.isError, true);
+		assert.ok(earlyResolved);
+		assert.strictEqual(c.pendingToolCalls.has("toolu_b"), false);
+
+		// Late tools/call for toolu_c is also recorded in unemittedToolCalls so MCP fails fast
+		assert.ok(c.unemittedToolCalls.has("toolu_c"));
+	});
+
+	it("maps Claude Code's sanitized MCP tool names (dots/colons -> underscores) back to pi's tool names", () => {
+		const tools = [
+			{ name: "lsp.hover", description: "Hover", parameters: { type: "object", properties: {} } },
+			{ name: "git:status", description: "Git status", parameters: { type: "object", properties: {} } },
+		];
+		const { customToolNameToPi } = __test.resolveMcpTools({ messages: [], tools });
+		assert.strictEqual(__test.piToolNameFor("mcp__custom-tools__lsp.hover", customToolNameToPi), "lsp.hover");
+		assert.strictEqual(__test.piToolNameFor("mcp__custom-tools__lsp_hover", customToolNameToPi), "lsp.hover");
+		assert.strictEqual(__test.piToolNameFor("mcp__custom-tools__git_status", customToolNameToPi), "git:status");
+	});
 });

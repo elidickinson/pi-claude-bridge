@@ -92,8 +92,19 @@ export class QueryProcess {
 	private started = false;
 	private child: SpawnedProcess | undefined;
 	private closed = false;
+	private settled = false;
+	private drainTimer: ReturnType<typeof setTimeout> | undefined;
+	private killTimer: ReturnType<typeof setTimeout> | undefined;
 	private resolveExit!: () => void;
-	readonly exited = new Promise<void>((resolve) => { this.resolveExit = resolve; });
+	readonly exited = new Promise<void>((resolve) => {
+		this.resolveExit = () => {
+			if (this.settled) return;
+			this.settled = true;
+			if (this.drainTimer) { clearTimeout(this.drainTimer); this.drainTimer = undefined; }
+			if (this.killTimer) { clearTimeout(this.killTimer); this.killTimer = undefined; }
+			resolve();
+		};
+	});
 	constructor(private stderr?: (data: string) => void) {}
 	spawn = (options: SpawnOptions): SpawnedProcess => {
 		if (this.closed || this.started) throw new Error("Query process spawned after close or more than once");
@@ -103,19 +114,46 @@ export class QueryProcess {
 		});
 		this.started = true;
 		this.child = child;
-		child.stderr.on("data", (data: Buffer) => this.stderr?.(data.toString()));
+		child.stderr?.on("data", (data: Buffer) => this.stderr?.(data.toString()));
+		child.on("error", () => this.resolveExit());
+		child.once("exit", () => {
+			this.drainTimer = setTimeout(() => {
+				this.drainTimer = undefined;
+				(child as { stdin?: { destroy?: () => void } }).stdin?.destroy?.();
+				(child as { stdout?: { destroy?: () => void } }).stdout?.destroy?.();
+				(child as { stderr?: { destroy?: () => void } }).stderr?.destroy?.();
+				this.resolveExit();
+			}, 200);
+			this.drainTimer.unref?.();
+		});
 		child.once("close", () => this.resolveExit());
 		return child;
 	};
-	/** A query constructor can throw after spawning, before returning a handle. */
 	terminate(): void {
 		this.close();
-		if (this.child && !this.child.killed) this.child.kill("SIGTERM");
+		const child = this.child as (SpawnedProcess & { exitCode?: number | null; signalCode?: string | null }) | undefined;
+		if (child && child.exitCode == null && child.signalCode == null && !child.killed) {
+			try { child.kill("SIGTERM"); } catch {}
+		}
+		this.armSigkillFallback();
 	}
-	/** Called only after closing the SDK query, which forbids a deferred spawn. */
 	close(): void {
 		this.closed = true;
-		if (!this.started) this.resolveExit();
+		if (!this.started) {
+			this.resolveExit();
+			return;
+		}
+		this.armSigkillFallback();
+	}
+	private armSigkillFallback(): void {
+		const child = this.child as (SpawnedProcess & { exitCode?: number | null; signalCode?: string | null }) | undefined;
+		if (!child || this.settled || this.killTimer || child.exitCode != null || child.signalCode != null) return;
+		this.killTimer = setTimeout(() => {
+			this.killTimer = undefined;
+			if (this.settled || child.exitCode != null || child.signalCode != null) return;
+			try { child.kill("SIGKILL"); } catch {}
+		}, 3000);
+		this.killTimer.unref?.();
 	}
 }
 
