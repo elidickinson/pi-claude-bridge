@@ -48,38 +48,107 @@ function boundaryIndex(records: readonly RecordEntry[], uuid: string | null): nu
 	return index;
 }
 
-export function resolveCut(records: readonly RecordEntry[], uuid: string | null): { uuid: string; index: number } {
-	const index = boundaryIndex(records, uuid);
+function primaryParentChain(records: readonly RecordEntry[]): { byUuid: Map<string, RecordEntry>; path: Set<string> } {
 	const byUuid = new Map(records.filter(chainEntry).map((r) => [r.uuid!, r]));
 	const path = new Set<string>();
-	let leaf = [...records].reverse().find(chainEntry);
+	// Detached `parentUuid: null` system records (such as api_error notices appended
+	// at EOF) do not extend the conversation graph; skip them when picking the chain leaf.
+	let leaf = [...records].reverse().find((r) => chainEntry(r) && !(r.type === "system" && r.parentUuid === null))
+		?? [...records].reverse().find(chainEntry);
 	while (leaf?.uuid) {
 		if (path.has(leaf.uuid)) throw new Error(`Cycle in session parent chain at ${leaf.uuid}`);
 		path.add(leaf.uuid);
 		leaf = leaf.parentUuid ? byUuid.get(leaf.parentUuid) : undefined;
 	}
-	let resolved = records[index].uuid!;
-	if (!path.has(resolved)) throw new Error(`Cut boundary ${resolved} is not on the primary parent chain`);
-	let end = index;
-	for (let i = index + 1; i < records.length; i++) {
+	return { byUuid, path };
+}
+
+function advanceThroughAttachments(
+	records: readonly RecordEntry[],
+	startAfter: number,
+	initialResolved: string,
+	path: ReadonlySet<string>,
+	retainedUuids: Set<string>,
+): { uuid: string; index: number } {
+	let resolved = initialResolved;
+	let end = startAfter;
+	for (let i = startAfter + 1; i < records.length; i++) {
 		const record = records[i];
 		if (record.type === "user" || record.type === "assistant" || record.attachment?.type === "queued_command") break;
-		if (chainEntry(record) && path.has(record.uuid!) && record.parentUuid === resolved) {
+		if (chainEntry(record) && path.has(record.uuid!) && (record.parentUuid === resolved || (typeof record.parentUuid === "string" && retainedUuids.has(record.parentUuid)))) {
 			resolved = record.uuid!;
+			retainedUuids.add(resolved);
+			end = i;
+		} else if (record.type === "attachment" && typeof record.parentUuid === "string" && retainedUuids.has(record.parentUuid)) {
+			// Retain sibling attachments (e.g. an @file attachment sharing its prompt's
+			// parentUuid with an earlier skill_listing) while keeping `resolved` on `path`.
+			if (typeof record.uuid === "string") retainedUuids.add(record.uuid);
 			end = i;
 		}
 	}
 	return { uuid: resolved, index: end };
 }
 
-/** Live result/replay order can differ from disk order. Retain all anchors
- * of the logical prefix, not just the last slot's own UUID. */
+function connectsToPrimaryChain(
+	record: RecordEntry,
+	path: ReadonlySet<string>,
+	prefixByUuid: ReadonlyMap<string, RecordEntry>,
+): boolean {
+	const seen = new Set<string>();
+	let cur: RecordEntry | undefined = record;
+	while (cur?.uuid) {
+		if (path.has(cur.uuid)) return true;
+		if (seen.has(cur.uuid)) return false;
+		seen.add(cur.uuid);
+		cur = cur.parentUuid ? prefixByUuid.get(cur.parentUuid) : undefined;
+	}
+	return false;
+}
+
+export function resolveCut(records: readonly RecordEntry[], uuid: string | null): { uuid: string; index: number } {
+	const index = boundaryIndex(records, uuid);
+	const { path } = primaryParentChain(records);
+	const resolved = records[index].uuid!;
+	if (!path.has(resolved)) throw new Error(`Cut boundary ${resolved} is not on the primary parent chain`);
+	return advanceThroughAttachments(records, index, resolved, path, new Set([resolved]));
+}
+
+/** Live result/replay order can differ from disk order, and parallel tool-result
+ * records can fan out from the same assistant `parentUuid` while a subsequent
+ * attachment or turn chains off an earlier sibling rather than the physically last one.
+ * Retain all anchors of the logical prefix and link the cut to the furthest primary-chain
+ * record covering that prefix. */
 export function resolveRecordingCut(records: readonly RecordEntry[], recorded: Recording, count: number): { uuid: string; index: number } {
 	validateRecording(recorded);
 	if (!count || count > recorded.digests.length || !recorded.cuttable[count - 1]) throw new Error(`Invalid session cut count ${count}`);
 	const retained = recorded.uuids.slice(0, count).filter((uuid): uuid is string => uuid !== null);
-	const index = Math.max(...retained.map((uuid) => boundaryIndex(records, uuid)));
-	const cut = resolveCut(records, records[index].uuid!);
+	const indices = retained.map((uuid) => boundaryIndex(records, uuid));
+	const maxIndex = Math.max(...indices);
+	const { path } = primaryParentChain(records);
+	const maxUuid = records[maxIndex].uuid!;
+	let cut: { uuid: string; index: number };
+	if (path.has(maxUuid)) {
+		cut = resolveCut(records, maxUuid);
+	} else {
+		const prefixEntries = records.slice(0, maxIndex + 1).filter(chainEntry);
+		const prefixByUuid = new Map(prefixEntries.map((r) => [r.uuid!, r]));
+		for (const idx of indices) {
+			const entry = records[idx];
+			if (!chainEntry(entry) || !connectsToPrimaryChain(entry, path, prefixByUuid)) {
+				throw new Error(`Cut boundary ${entry.uuid ?? "unknown"} is not on the primary parent chain`);
+			}
+		}
+		let primaryUuid: string | undefined;
+		for (let k = maxIndex; k >= 0; k--) {
+			if (chainEntry(records[k]) && path.has(records[k].uuid!)) {
+				primaryUuid = records[k].uuid!;
+				break;
+			}
+		}
+		if (!primaryUuid) throw new Error(`Cut boundary ${maxUuid} is not on the primary parent chain`);
+		const retainedUuids = new Set(prefixEntries.map((r) => r.uuid!));
+		cut = advanceThroughAttachments(records, maxIndex, primaryUuid, path, retainedUuids);
+	}
 	// A later anchor absent from the file (a torn final append) cannot be inside the cut.
 	for (const uuid of recorded.uuids.slice(count)) {
 		const index = uuid === null ? -1 : findBoundary(records, uuid);

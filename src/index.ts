@@ -648,7 +648,7 @@ function syncSharedSession(
 	// and a fork's resumeSessionAt suppresses interrupted-prompt resume (#274).
 	const writeInlinePrefix = mayInline && (row === 4 || row === 6);
 	if (writeInlinePrefix) row = compared.cutCount ? 7 : 5;
-	const reason = writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
+	let reason = writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
 		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
 		: row === 4 ? "equal-digests" : compared.equal ? (state.dirtyTail ? "dirty-tail" : "stdin-after-hidden-reply") : "history-difference";
 	const decision = (path: string, after: string) => {
@@ -672,18 +672,35 @@ function syncSharedSession(
 	let parentUuid: string | undefined;
 	if (row === 6 || row === 7) {
 		const transcript = readTranscript(state!);
-		const cut = resolveRecordingCut(transcript, state!, compared.cutCount);
-		recorded = prefixRecording(state!, compared.cutCount);
-		if (row === 6) {
-			decision("fork", targetSessionId);
-			return { sessionId: state!.ccSessionId, targetSessionId, created: true, forkAt: cut.uuid, recorded, state };
+		let cut: { uuid: string; index: number } | null = null;
+		try {
+			cut = resolveRecordingCut(transcript, state!, compared.cutCount);
+		} catch (error) {
+			diagDump("cut_resolution_fallback", {
+				piSessionId: piSessionId ?? null,
+				ccSessionId: state!.ccSessionId,
+				row,
+				cutCount: compared.cutCount,
+				error: errorMessage(error),
+			});
 		}
-		const rest = priors.slice(compared.cutCount);
-		const replaced = transcript.slice(cut.index + 1);
-		const suffix = importHistory(session, rest, customToolNameToSdk, collectCarriedAttachments(replaced), recordedToolResults(replaced, state!.digests, rest));
-		recorded = { digests: [...recorded.digests, ...suffix.digests], uuids: [...recorded.uuids, ...suffix.uuids], cuttable: [...recorded.cuttable, ...suffix.cuttable] };
-		prefix = transcript.slice(0, cut.index + 1);
-		parentUuid = cut.uuid;
+		if (cut) {
+			recorded = prefixRecording(state!, compared.cutCount);
+			if (row === 6) {
+				decision("fork", targetSessionId);
+				return { sessionId: state!.ccSessionId, targetSessionId, created: true, forkAt: cut.uuid, recorded, state };
+			}
+			const rest = priors.slice(compared.cutCount);
+			const replaced = transcript.slice(cut.index + 1);
+			const suffix = importHistory(session, rest, customToolNameToSdk, collectCarriedAttachments(replaced), recordedToolResults(replaced, state!.digests, rest));
+			recorded = { digests: [...recorded.digests, ...suffix.digests], uuids: [...recorded.uuids, ...suffix.uuids], cuttable: [...recorded.cuttable, ...suffix.cuttable] };
+			prefix = transcript.slice(0, cut.index + 1);
+			parentUuid = cut.uuid;
+		} else {
+			row = 5;
+			reason = "cut-resolution-fallback";
+			recorded = importHistory(session, priors, customToolNameToSdk, collectCarriedAttachments(transcript), recordedToolResults(transcript, state!.digests, priors));
+		}
 	} else {
 		// Nothing is kept, but the old transcript's @file expansions and tool results
 		// still belong to messages pi kept unchanged.

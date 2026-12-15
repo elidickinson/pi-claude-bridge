@@ -238,6 +238,112 @@ it("a replay acknowledged before result frames retains its later-on-disk steer b
 });
 
 
+it("resolves parallel tool-result sibling fan-out when the primary chain continues from an earlier sibling", { timeout: 30_000 }, async () => {
+	const history = [user("warm"), say("warm answer"), user("parallel"), assistant([tool("X"), tool("Y")]), result("X"), result("Y"), say("SECRET")];
+	const source = createSession({ projectPath: root, model: "sonnet" });
+	const uuids = [
+		source.addUserMessage("warm"),
+		source.addAssistantMessage([{ type: "text", text: "warm answer" }]),
+		source.addUserMessage("parallel"),
+		source.addAssistantMessage(["X", "Y"].map((id) => ({ type: "tool_use", id, name: "Read", input: {} }))),
+	];
+	uuids.push(source.addToolResults([{ toolUseId: "X", content: "value-X" }]));
+	uuids.push(source.addToolResults([{ toolUseId: "Y", content: "value-Y" }]));
+	const snapshot = source.addAttachment({ type: "prompt_snapshot", systemPrompt: ["kept fanout snapshot"] });
+	uuids.push(source.addAssistantMessage([{ type: "text", text: "SECRET" }]));
+	source.save();
+	// Both R_X (uuids[4]) and R_Y (uuids[5]) share parentUuid = uuids[3], while
+	// `snapshot` (and therefore the primary chain leaf) chains off R_X (uuids[4])!
+	const records = source.records.map((r) => {
+		if (r.uuid === uuids[5]) return { ...r, parentUuid: uuids[3] };
+		if (r.uuid === snapshot) return { ...r, parentUuid: uuids[4] };
+		return r;
+	});
+	writeFileSync(source.jsonlPath, records.map((r) => JSON.stringify(r) + "\n").join(""));
+	const state = {
+		ccSessionId: source.sessionId,
+		cwd: root,
+		model: "sonnet",
+		promptDigest: "",
+		dirtyTail: false,
+		digests: digestMessages(history),
+		uuids,
+		cuttable: [true, true, true, false, false, true, true],
+	};
+	__test.setSharedSession("pi", state);
+	const cut = resolveRecordingCut(readTranscript(state), state, 6);
+	assert.equal(cut.uuid, snapshot, "cut advances through primary-chain attachment hanging off R_X");
+	assert.equal(cut.index, 6, "cut index retains both R_X, R_Y, and the attachment");
+
+	const synced = sync([...history.slice(0, 6), say("REDACTED")]);
+	const rewritten = openSession({ sessionId: synced.targetSessionId, projectPath: root });
+	for (const uuid of [uuids[4], uuids[5], snapshot]) assert.ok(rewritten.records.some((r) => r.uuid === uuid));
+	const body = await nativeRequest(synced.targetSessionId);
+	assert.match(JSON.stringify(body.messages), /value-X/);
+	assert.match(JSON.stringify(body.messages), /value-Y/);
+	assert.match(JSON.stringify(body.messages), /REDACTED/);
+	assert.doesNotMatch(JSON.stringify(body.messages), /SECRET/);
+});
+
+it("ignores detached trailing parentUuid:null system records and retains sibling @file attachments at a cut boundary", () => {
+	const prompt = "review @fixture";
+	const history = [user(prompt), say("SECRET")];
+	const source = createSession({ projectPath: root, model: "sonnet" });
+	const u0 = source.addUserMessage(prompt);
+	const skillListing = source.addAttachment({ type: "skill_listing", skills: [] });
+	const fileAtt = source.addAttachment({
+		type: "file",
+		filename: "fixture",
+		content: { type: "text", file: { filePath: "fixture", content: "sibling-fixture-bytes" } },
+	});
+	const a1 = source.addAssistantMessage([{ type: "text", text: "SECRET" }]);
+	source.save();
+	// Make skillListing and fileAtt sibling attachments off u0, chain a1 off skillListing,
+	// and append a detached trailing system record with parentUuid: null at EOF.
+	const patched = [
+		...source.records.map((r) => {
+			if (r.uuid === fileAtt) return { ...r, parentUuid: u0 };
+			if (r.uuid === a1) return { ...r, parentUuid: skillListing };
+			return r;
+		}),
+		{ type: "system", subtype: "api_error", uuid: "detached-sys-eof", parentUuid: null, sessionId: source.sessionId },
+	];
+	writeFileSync(source.jsonlPath, patched.map((r) => JSON.stringify(r) + "\n").join(""));
+	const state = {
+		ccSessionId: source.sessionId,
+		cwd: root,
+		model: "sonnet",
+		promptDigest: "",
+		dirtyTail: false,
+		digests: digestMessages(history),
+		uuids: [u0, a1],
+		cuttable: [true, true],
+	};
+	__test.setSharedSession("pi", state);
+	const cut = resolveCut(readTranscript(state), u0);
+	assert.equal(cut.uuid, skillListing, "primary chain anchor stays on path");
+	assert.equal(cut.index, 2, "sibling @file attachment sharing prompt parentUuid is retained in cut");
+
+	const synced = sync([user(prompt), say("REDACTED")]);
+	const rewritten = openSession({ sessionId: synced.targetSessionId, projectPath: root });
+	assert.ok(rewritten.records.some((r) => r.uuid === fileAtt), "rewritten prefix keeps sibling @file attachment");
+});
+
+it("falls back to a full pi-history rebuild instead of permanently bricking the session when cut resolution fails", () => {
+	const history = [user("u1"), say("a1"), user("u2"), say("a2")];
+	const { session, state } = seed(history);
+	// Corrupt the recorded UUID pointer so resolveRecordingCut fails with absent boundary,
+	// while the JSONL file itself remains valid JSON lines.
+	state.dirtyTail = true;
+	state.uuids = ["missing-anchor-uuid", ...state.uuids.slice(1)];
+	const synced = sync(history);
+	assert.equal(synced.created, true);
+	assert.equal(synced.forkAt, undefined, "failed cut falls back to full rebuild rather than throwing");
+	assert.notEqual(synced.targetSessionId, session.sessionId);
+	const rebuilt = openSession({ sessionId: synced.targetSessionId, projectPath: root });
+	assert.equal(rebuilt.messages.length, 4);
+});
+
 async function nativeRequest(sessionId) {
 	const requests = [];
 	const server = createServer(async (request, response) => {
