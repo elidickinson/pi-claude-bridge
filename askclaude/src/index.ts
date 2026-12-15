@@ -16,29 +16,18 @@ import { buildActionSummary, type ToolCallState } from "./ui.js";
 
 type AskClaudeMode = "full" | "read" | "none";
 
-// Mode presets — which CC tools are blocked per mode. Only block tools that
-// can't work (no pi TUI for user interaction). Other CC tools (Agent,
-// SendMessage, RemoteTrigger, Tasks, etc.) are intentionally not blocked.
+// Mode presets. Restricted modes ("read", "none") use an explicit `tools`
+// allowlist with `permissionMode: "dontAsk"` instead of a `disallowedTools`
+// denylist under `bypassPermissions`, so newly added or platform-specific
+// built-in tools (PowerShell, Workflow, Monitor, WebFetch/WebSearch, Agent,
+// SendMessage, etc.) cannot leak into read-only or toolless calls.
 const ASKCLAUDE_ALWAYS_BLOCKED = [
 	"AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
 	"ToolSearch", // probes for blocked tools, wastes tokens
 	"ScheduleWakeup", // no harness to fire wakeup from inside a delegated subagent
 ];
-const MODE_DISALLOWED_TOOLS: Record<AskClaudeMode, string[]> = {
-	full: ASKCLAUDE_ALWAYS_BLOCKED,
-	read: [
-		...ASKCLAUDE_ALWAYS_BLOCKED,
-		"Write", "Edit", "Bash", "NotebookEdit",
-		"EnterWorktree", "ExitWorktree", "CronCreate", "CronDelete", "TeamCreate", "TeamDelete",
-	],
-	none: [
-		...ASKCLAUDE_ALWAYS_BLOCKED,
-		"Read", "Write", "Edit", "Glob", "Grep", "Bash", "Agent",
-		"NotebookEdit", "EnterWorktree", "ExitWorktree",
-		"CronCreate", "CronDelete", "TeamCreate", "TeamDelete",
-		"WebFetch", "WebSearch",
-	],
-};
+const READ_ONLY_TOOLS = ["Read", "Glob", "Grep"] as const;
+const VALID_MODES = new Set<AskClaudeMode>(["full", "read", "none"]);
 
 // The pi tools whose names match a Claude Code builtin. CC runs its own tools
 // here, so pi's calls to these replay under the builtin's name; every other pi
@@ -97,15 +86,20 @@ async function promptAndWait(
 	},
 ): Promise<string> {
 	const { cwd } = options;
-	const disallowedTools = MODE_DISALLOWED_TOOLS[mode];
-	if (!disallowedTools) throw new Error(`Invalid AskClaude mode: ${String(mode)}`);
+	if (!VALID_MODES.has(mode)) throw new Error(`Invalid AskClaude mode: ${String(mode)}`);
+	const modeTools: string[] | undefined = mode === "none" ? [] : mode === "read" ? [...READ_ONLY_TOOLS] : undefined;
+	const permissionMode = mode === "full" ? "bypassPermissions" : "dontAsk";
 	const model = options.model ?? "opus";
 	const effort = options.thinking && options.thinking !== "off" ? REASONING_TO_EFFORT[options.thinking] : undefined;
 	// Skills are offered only when CC has a Read tool to open them with.
-	const skillsBlock = disallowedTools.includes("Read") ? undefined : formatSkillsForPrompt(options.skills ?? []).trim() || undefined;
+	const skillsBlock = mode === "none" ? undefined : formatSkillsForPrompt(options.skills ?? []).trim() || undefined;
 	const claudeExecutable = options.provider?.pathToClaudeCodeExecutable;
 
-	const extraArgs: Record<string, string | null> = effort ? { "thinking-display": "summarized" } : {};
+	// Keep LLM-supplied prompts starting with "/" literal rather than dispatching user slash commands.
+	const extraArgs: Record<string, string | null> = {
+		"disable-slash-commands": null,
+		...(effort ? { "thinking-display": "summarized" } : {}),
+	};
 
 	const cliDebug = makeCliDebugOptions("askclaude");
 	const childProcess = new QueryProcess(cliDebug.stderr);
@@ -142,14 +136,15 @@ async function promptAndWait(
 			prompt,
 			options: {
 				cwd,
-				env: ccChildEnv(),
-				permissionMode: "bypassPermissions",
+				env: mode === "full" ? ccChildEnv() : { ...ccChildEnv(), CLAUDE_CODE_USE_POWERSHELL_TOOL: "0" },
+				permissionMode,
 				settings: { autoMemoryEnabled: options.provider?.autoMemoryEnabled ?? false, claudeMdExcludes: CLAUDE_MD_EXCLUDES },
 				// skills: [] suppresses Claude Code's own skill listing, a system-reminder naming
 				// every skill under the ~/.claude estate. Pi-side skills arrive via skillsBlock,
 				// which is meant to be the only channel.
 				skills: [],
-				disallowedTools,
+				...(modeTools !== undefined ? { tools: modeTools, ...(modeTools.length ? { allowedTools: modeTools } : {}) } : {}),
+				disallowedTools: ASKCLAUDE_ALWAYS_BLOCKED,
 				...(effort ? { effort } : {}),
 				// Preset unconditionally: omitting it leaves the child on the SDK's bare default,
 				// without its tool and permission guidance.

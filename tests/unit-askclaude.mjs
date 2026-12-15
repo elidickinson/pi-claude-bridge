@@ -144,3 +144,51 @@ it("an empty tool result in imported history gets Claude Code's no-output placeh
 		{ type: "tool_result", tool_use_id: "t2", content: "(mcp__custom-tools__touch completed with no output)" },
 	]);
 });
+
+
+it("none mode disables every built-in tool (including PowerShell, Workflow, SendMessage), skips user slash commands, and uses dontAsk", { timeout: 120_000 }, async () => {
+	const prevPs = process.env.CLAUDE_CODE_USE_POWERSHELL_TOOL;
+	process.env.CLAUDE_CODE_USE_POWERSHELL_TOOL = "1";
+	const commandDir = join(process.env.CLAUDE_CONFIG_DIR, "commands");
+	const { mkdirSync, writeFileSync } = await import("node:fs");
+	mkdirSync(commandDir, { recursive: true });
+	writeFileSync(join(commandDir, "askprobe.md"), "EXPANDED-USER-COMMAND");
+	try {
+		const result = await run({ prompt: "/askprobe check", isolated: true, mode: "none" });
+		assert.equal(result.details.error, undefined, result.content[0].text);
+		assert.equal(result.content[0].text, "ACK");
+		const launch = launches.at(-1);
+		assert.equal(launch.permissionMode, "dontAsk");
+		assert.deepEqual(launch.tools, []);
+		assert.ok("disable-slash-commands" in launch.extraArgs);
+		const lastReq = requests.at(-1);
+		assert.deepEqual((lastReq.tools ?? []).map((t) => t.name), []);
+		assert.doesNotMatch(JSON.stringify(lastReq.messages), /EXPANDED-USER-COMMAND/);
+	} finally {
+		rmSync(commandDir, { recursive: true, force: true });
+		if (prevPs === undefined) delete process.env.CLAUDE_CODE_USE_POWERSHELL_TOOL;
+		else process.env.CLAUDE_CODE_USE_POWERSHELL_TOOL = prevPs;
+	}
+});
+
+it("read mode allowlists only Read, Glob, and Grep (excluding PowerShell, WebFetch, WebSearch, Workflow, and Agent)", { timeout: 120_000 }, async () => {
+	const prevPs = process.env.CLAUDE_CODE_USE_POWERSHELL_TOOL;
+	process.env.CLAUDE_CODE_USE_POWERSHELL_TOOL = "1";
+	try {
+		const result = await run({ prompt: "inspect codebase", isolated: true, mode: "read" });
+		assert.equal(result.details.error, undefined, result.content[0].text);
+		const launch = launches.at(-1);
+		assert.equal(launch.permissionMode, "dontAsk");
+		assert.deepEqual(launch.tools, ["Read", "Glob", "Grep"]);
+		assert.deepEqual(launch.allowedTools, ["Read", "Glob", "Grep"]);
+		assert.ok("disable-slash-commands" in launch.extraArgs);
+		const sentTools = (requests.at(-1).tools ?? [])
+			.map((t) => t.name)
+			.filter((name) => name !== "DeferredToolPlaceholder")
+			.sort();
+		assert.deepEqual(sentTools, ["Glob", "Grep", "Read"]);
+	} finally {
+		if (prevPs === undefined) delete process.env.CLAUDE_CODE_USE_POWERSHELL_TOOL;
+		else process.env.CLAUDE_CODE_USE_POWERSHELL_TOOL = prevPs;
+	}
+});
