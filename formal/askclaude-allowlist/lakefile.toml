@@ -1,0 +1,6 @@
+name = "askclaude_allowlist_formal"
+version = "0.1.0"
+defaultTargets = ["AskClaudeAllowlist"]
+
+[[lean_lib]]
+name = "AskClaudeAllowlist"
