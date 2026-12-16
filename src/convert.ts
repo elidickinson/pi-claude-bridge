@@ -120,10 +120,14 @@ export function convertPiMessages(
 	// last index in the *given* array with role "assistant", not literally
 	// messages.length-1 — a user message or tool result may follow it in an
 	// arbitrary slice (settledPrefixes in diag/lib/write-path.mjs accounts
-	// for exactly this).
+	// for exactly this). A turn with no content is skipped: the branch below
+	// drops those as aborted, so it can never be the message that lands at the
+	// tail.
 	let lastAssistantIdx = -1;
 	for (let i = messages.length - 1; i >= 0; i--) {
-		if (messages[i].role === "assistant") { lastAssistantIdx = i; break; }
+		if (messages[i].role !== "assistant" || !(Array.isArray(messages[i].content) ? messages[i].content.length : 0)) continue;
+		lastAssistantIdx = i;
+		break;
 	}
 	// The user message collecting this assistant turn's tool results, if one has
 	// been emitted yet, and the index of the assistant message it belongs to. Both

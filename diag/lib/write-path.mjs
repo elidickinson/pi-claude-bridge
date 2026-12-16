@@ -85,7 +85,9 @@ export function settledPrefixes(messages) {
 		if (msg.role === "assistant" && Array.isArray(msg.content)) {
 			for (const b of msg.content) if (b.type === "toolCall") pending.add(b.id);
 		}
-		if (msg.role === "assistant") lastAssistantUnreplayable = droppedAtTail(msg);
+		// Matches convertPiMessages: a turn with no content is dropped as aborted,
+		// so it cannot be the message that lands at the tail.
+		if (msg.role === "assistant" && Array.isArray(msg.content) && msg.content.length) lastAssistantUnreplayable = droppedAtTail(msg);
 		if (msg.role === "toolResult") pending.delete(msg.toolCallId);
 		if (pending.size === 0 && !lastAssistantUnreplayable) lengths.push(i + 1);
 	}

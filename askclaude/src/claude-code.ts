@@ -240,9 +240,15 @@ export function convertPiMessages(messages: PiMessage[], toolNames: ReadonlyMap<
 	// of the assistant message it belongs to.
 	let turnResults: { role: "user"; content: Array<ToolResultBlock | Record<string, unknown>> } | null = null;
 	let turnAssistantIdx: number | null = null;
-	// The last assistant message in this slice, which is the one that can land as
-	// a content-free tail and make every request 400 (see the drop below).
-	const lastAssistantIdx = messages.reduce((last, m, i) => (m.role === "assistant" ? i : last), -1);
+	// The last assistant message in this slice that can land as a content-free
+	// tail and make every request 400 (see the drop below). Empty turns are
+	// skipped: they are dropped as aborted, so they never land at the tail.
+	let lastAssistantIdx = -1;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (messages[i].role !== "assistant" || !(Array.isArray(messages[i].content) ? messages[i].content.length : 0)) continue;
+		lastAssistantIdx = i;
+		break;
+	}
 
 	for (const [msgIndex, msg] of messages.entries()) {
 		if (msg.role === "user") {

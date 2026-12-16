@@ -202,6 +202,31 @@ describe("thinking block filtering", () => {
 		];
 		assert.equal(convert(msgs)[0].content[0].type, "tool_use");
 	});
+
+	// Ours, but the signature never arrived because the stream was cut mid-thought.
+	it("assistant with unsigned bridge thinking, IS latest → dropped entirely", () => {
+		const msgs = [
+			{ role: "assistant", provider: "claude-bridge", content: [
+				{ type: "thinking", thinking: "cut off" },
+			]},
+		];
+		assert.equal(convert(msgs).length, 0);
+	});
+
+	// Two aborts in a row: the empty turn is dropped as aborted, so the tail is
+	// the thinking-only turn before it and has to be dropped too.
+	it("thinking-only turn followed by an empty aborted turn → both dropped", () => {
+		const msgs = [
+			{ role: "user", content: "go" },
+			{ role: "assistant", provider: "deepseek", content: [
+				{ type: "thinking", thinking: "deep thoughts" },
+			]},
+			{ role: "assistant", content: [] },
+		];
+		const result = convert(msgs);
+		assert.equal(result.length, 1);
+		assert.equal(result[0].role, "user");
+	});
 });
 
 describe("message structure", () => {
