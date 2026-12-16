@@ -66,7 +66,7 @@ Create `~/.pi/agent/claude-bridge.json`
 
 - `strictMcpConfig` - block MCP servers from `~/.claude.json` / `.mcp.json` (default `true`). Cloud MCP (Gmail/Drive via claude.ai OAuth) is always blocked.
 - `autoMemoryEnabled` - enable Claude Code's auto-memory system (default `false`).
-- `disableAllHooks` - stop Claude Code from running your `~/.claude/settings.json` and plugin hooks inside bridge turns (default `false`). Use it when a pi extension already runs those hooks, so they don't fire twice.
+- `disableAllHooks` - stop Claude Code from running your `~/.claude/settings.json` and plugin hooks inside bridge turns (default `false`). Use it when a pi extension already runs those hooks, so they don't fire twice. Managed hooks still run.
 - `systemPromptPreset` - Claude Code's own system prompt goes in front, with pi's whole prompt appended (default `"claude_code"`). Set to `false` to make pi's prompt the whole system prompt.
 - `pathToClaudeCodeExecutable` - path to the `claude` binary. Useful if your OS/filesystem has the SDK's bundled musl/glibc binaries in a place where they can't run. For example, with Nix you can set the binary to `"/home/you/.nix-profile/bin/claude"`.
 - `forceTwoHundredK` - array of model ids to pin to 200K context (bare id, no `[1m]` suffix). Use if pi-ai declares a model at 1M but Claude Code won't serve it on your plan.
