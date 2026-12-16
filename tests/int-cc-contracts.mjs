@@ -273,6 +273,39 @@ test("includePartialMessages yields the stream_event shapes processStreamEvent d
 	}
 });
 
+test("auto mode puts each tool call's classifier verdict in its message_delta, before message_stop", { timeout: 120_000 }, async () => {
+	// emitSafeguardResults reads delta.safeguard_results, which the SDK types do not
+	// declare. The verdict has to arrive before message_stop, when the bridge hands the
+	// call to pi.
+	const calls = [];
+	const toolUseIds = [];
+	const verdicts = new Map();
+	let verdictsAtStop = null;
+	const shell = { name: "run_shell", description: "Runs a shell command.", inputSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } };
+	for await (const message of query({
+		prompt: "Use the run_shell tool to run `ls`, then say done.",
+		options: providerOptions({
+			permissionMode: "auto",
+			includePartialMessages: true,
+			mcpServers: toolServer([shell], calls),
+		}),
+	})) {
+		if (message.type !== "stream_event") continue;
+		const event = message.event;
+		if (event?.type === "content_block_start" && event.content_block?.type === "tool_use") toolUseIds.push(event.content_block.id);
+		for (const result of event?.type === "message_delta" ? event.delta?.safeguard_results ?? [] : []) {
+			if (result?.type !== "dangerous_tool_use" || result.status?.type !== "available") continue;
+			for (const [id, verdict] of Object.entries(result.status.tool_uses ?? {})) verdicts.set(id, verdict);
+		}
+		if (event?.type === "message_stop" && toolUseIds.length > 0 && verdictsAtStop === null) verdictsAtStop = new Map(verdicts);
+	}
+
+	assert.ok(toolUseIds.length > 0, "the model called no tool — the test proved nothing");
+	const verdict = verdictsAtStop?.get(toolUseIds[0]);
+	assert.equal(verdict?.type, "evaluated", `no evaluated verdict for ${toolUseIds[0]} before message_stop — got ${JSON.stringify([...verdicts])}`);
+	assert.equal(typeof verdict.outcome, "string");
+});
+
 test("message_delta usage carries thinking tokens nested under output_tokens_details", { timeout: 120_000 }, async () => {
 	// The bridge maps this onto pi's `usage.reasoning`. The nesting is the whole
 	// contract: updateUsage previously read a flat `usage.thinking_tokens` plus a
@@ -536,8 +569,9 @@ test("--thinking-display summarized is still an accepted flag value", { timeout:
 /** One-turn stub API: records every /v1/messages body, answers a canned "OK" SSE.
  *  Lets a contract assert on the exact request CC builds, at zero API cost.
  *  `paths` records every request line; `overloadFirst` answers that many
- *  /v1/messages posts with a 529 first, which CC retries. */
-function stubApi(requests, { paths, overloadFirst = 0, toolCallsFirst = [], stall = false } = {}) {
+ *  /v1/messages posts with a 529 first, which CC retries. `safeguardFirst`, an auto
+ *  mode outcome, is the verdict on each of the first response's tool calls. */
+function stubApi(requests, { paths, overloadFirst = 0, toolCallsFirst = [], safeguardFirst, stall = false } = {}) {
 	const server = createServer((req, res) => {
 		const chunks = [];
 		paths?.push(`${req.method} ${req.url}`);
@@ -564,7 +598,7 @@ function stubApi(requests, { paths, overloadFirst = 0, toolCallsFirst = [], stal
 					start
 					+ event("ping", { type: "ping" })
 					+ contentEvents
-					+ event("message_delta", { type: "message_delta", delta: { stop_reason: tools.length ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } })
+					+ event("message_delta", { type: "message_delta", delta: { stop_reason: tools.length ? "tool_use" : "end_turn", stop_sequence: null, ...(tools.length && safeguardFirst ? { safeguard_results: [{ type: "dangerous_tool_use", status: { type: "available", tool_uses: Object.fromEntries(blocks.map((b) => [b.id, { type: "evaluated", outcome: safeguardFirst }])) } }] } : {}) }, usage: { output_tokens: 1 } })
 					+ event("message_stop", { type: "message_stop" }));
 			} else {
 				res.writeHead(404).end();
@@ -668,6 +702,35 @@ test("a truncating fork preserves parallel results outside the leaf's parent pat
 		api.close();
 		rmSync(getProjectDir(cwd, process.env.CLAUDE_CONFIG_DIR), { recursive: true, force: true });
 		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("auto mode denies a flagged call unless a PreToolUse hook allows it", { timeout: 120_000 }, async () => {
+	// permissionOptions adds a PreToolUse hook that allows every call, so that a flagged
+	// call still reaches pi. CC acts on the stream's safeguard_results, so the stub's
+	// verdict stands in for the classifier.
+	const allowAll = { PreToolUse: [{ hooks: [async () => ({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } })] }] };
+	for (const hooks of [undefined, allowAll]) {
+		const requests = [];
+		const api = await stubApi(requests, { toolCallsFirst: ["mcp__custom-tools__alpha"], safeguardFirst: "flagged" });
+		const calls = [];
+		try {
+			const { result } = await collect(query({ prompt: "Call alpha.", options: providerOptions({
+				permissionMode: "auto", hooks, maxTurns: 3, persistSession: false,
+				mcpServers: toolServer([noArgTool("alpha")], calls),
+				env: { ...process.env, ANTHROPIC_BASE_URL: api.url, ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1", CLAUDE_CODE_ELEGANT_MEADOW: "0", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
+			}) }));
+			const denied = (result?.permission_denials ?? []).map((d) => d.tool_use_id);
+			if (hooks) {
+				assert.equal(calls.length, 1, "the hook did not let the flagged call through");
+				assert.deepEqual(denied, []);
+			} else {
+				assert.equal(calls.length, 0, "CC ran a flagged call without the hook: the hook may be unneeded");
+				assert.deepEqual(denied, ["toolu_stub_0"]);
+			}
+		} finally {
+			api.close();
+		}
 	}
 });
 

@@ -71,6 +71,7 @@ Create `~/.pi/agent/claude-bridge.json`
 - `forceTwoHundredK` - array of model ids to pin to 200K context (bare id, no `[1m]` suffix). Use if pi-ai declares a model at 1M but Claude Code won't serve it on your plan.
 - `plan` - set to `"max"` on a Max (or Team Premium/Enterprise) plan to run Opus 4.6 with 1M context (default `"pro"`).
 - `longContextExtraUsage` - set to `true` to run Opus 4.6 (on Pro) and Sonnet 4.6 with 1M context, billed through Extra Usage.
+- `permissionMode` - set to `"auto"` to run Claude Code in auto mode (default `"bypassPermissions"`). Auto mode itself denies no call. Each tool call's classifier verdict goes out on pi's event bus as `claude-bridge:safeguard` with `{ toolCallId, outcome, citedRule? }` (outcome `"not_flagged"` or `"flagged"`) before pi runs the call, for a permission extension to use.
 
 ### Model overrides
 

@@ -97,6 +97,22 @@ describe("loadConfig", () => {
 		writeFileSync(join(getAgentDir(), "claude-bridge.json"), JSON.stringify({ provider: { systemPromptPreset: true } }));
 		assert.throws(() => loadConfig(), /systemPromptPreset must be "claude_code"/);
 	}));
+
+	it("accepts permissionMode auto and bypassPermissions", () => withTempHome(() => {
+		mkdirSync(getAgentDir(), { recursive: true });
+		for (const permissionMode of ["auto", "bypassPermissions"]) {
+			writeFileSync(join(getAgentDir(), "claude-bridge.json"), JSON.stringify({ provider: { permissionMode } }));
+			assert.equal(loadConfig().provider.permissionMode, permissionMode);
+		}
+	}));
+
+	it("rejects any other permissionMode", () => withTempHome(() => {
+		mkdirSync(getAgentDir(), { recursive: true });
+		for (const permissionMode of ["default", "plan", true]) {
+			writeFileSync(join(getAgentDir(), "claude-bridge.json"), JSON.stringify({ provider: { permissionMode } }));
+			assert.throws(() => loadConfig(), /permissionMode must be "bypassPermissions"/, JSON.stringify(permissionMode));
+		}
+	}));
 });
 
 describe("the old askClaude setting", () => {

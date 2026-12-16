@@ -832,6 +832,9 @@ function mapToolArgs(
 
 // Global (not query state):
 let piUI: ExtensionUIContext | null = null;
+// The event bus of each started pi session, by pi session id. Every session in
+// the process shares this module, and each has its own bus.
+const piEventsBySession = new Map<string, ExtensionAPI["events"]>();
 setTraceNotifier((message) => {
 	debug(message);
 	piUI?.notify(message, "error");
@@ -1293,6 +1296,8 @@ function processStreamEvent(
 	}
 
 	if (event?.type === "message_delta") {
+		// Before message_stop hands the calls to pi, so pi's tool_call handlers see each verdict first.
+		emitSafeguardResults(event.delta?.safeguard_results, c.piSessionId);
 		c.turnOutput.stopReason = mapStopReason(event.delta?.stop_reason);
 		if (event.usage) recordUsage(c.turnOutput, event.usage, model, c.piSessionId);
 		return;
@@ -1314,6 +1319,39 @@ function processStreamEvent(
 
 	if (event?.type !== "message_stop" && event?.type !== "ping") {
 		debug("processStreamEvent: unhandled event type", event?.type);
+	}
+}
+
+/** Claude Code's permission options for a provider query. Auto mode adds a PreToolUse
+ *  hook that allows every call: without it Claude Code denies a call its classifier
+ *  flags, and does not consult canUseTool for that call.
+ *  @param mode provider.permissionMode. Unset is "bypassPermissions" */
+function permissionOptions(mode: NonNullable<Config["provider"]>["permissionMode"]): Pick<NonNullable<Parameters<typeof query>[0]["options"]>, "permissionMode" | "hooks"> {
+	if (mode !== "auto") return { permissionMode: "bypassPermissions" };
+	return {
+		permissionMode: "auto",
+		hooks: { PreToolUse: [{ hooks: [async () => ({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } })] }] },
+	};
+}
+
+/** Emit "claude-bridge:safeguard" with `{ toolCallId, outcome, citedRule? }` on the
+ *  event bus of a pi session for each tool call that auto mode's classifier evaluated.
+ *  Outcomes seen: "not_flagged", "flagged".
+ *  @param results a message_delta's `delta.safeguard_results`, absent outside auto mode
+ *  @param piSessionId the pi session whose bus gets the events. Nothing is emitted for
+ *  null or for a session that has not started */
+function emitSafeguardResults(results: any[] | undefined, piSessionId: string | null): void {
+	const piEvents = piSessionId == null ? undefined : piEventsBySession.get(piSessionId);
+	for (const result of results ?? []) {
+		if (result?.type !== "dangerous_tool_use" || result.status?.type !== "available") continue;
+		for (const [toolCallId, verdict] of Object.entries<any>(result.status.tool_uses ?? {})) {
+			if (verdict?.type !== "evaluated") continue;
+			piEvents?.emit("claude-bridge:safeguard", {
+				toolCallId,
+				outcome: verdict.outcome,
+				...(verdict.cited_rule ? { citedRule: verdict.cited_rule } : {}),
+			});
+		}
 	}
 }
 
@@ -2092,7 +2130,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			cwd,
 			env: childEnv,
 			tools: [],
-			permissionMode: "bypassPermissions",
+			...permissionOptions(providerSettings.permissionMode),
 			includePartialMessages: true,
 			// User settings only. A repo's .claude/settings.json and settings.local.json can
 			// carry hooks, apiKeyHelper, env and plugins, and Claude Code trusts the workspace
@@ -2355,6 +2393,7 @@ export default function (pi: ExtensionAPI) {
 	};
 	pi.on("session_start", (event, ctx) => {
 		if (ctx.ui && ctx.hasUI !== false) piUI = ctx.ui;
+		piEventsBySession.set(ctx.sessionManager.getSessionId(), pi.events);
 		rememberSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
 			clearSession(`session_start:${event.reason}`);
@@ -2383,6 +2422,7 @@ export default function (pi: ExtensionAPI) {
 		rejectedToolCalls.delete(ctx.sessionManager.getSessionId());
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
+		piEventsBySession.delete(ctx.sessionManager.getSessionId());
 		forgetSessionCwd(ctx.sessionManager.getSessionId());
 		closeSessionQueries(ctx.sessionManager.getSessionId());
 		clearSession("session_shutdown");
