@@ -28,6 +28,10 @@ import { createRequire } from "node:module";
 //   Sonnet 5.5, CC adds "The user hasn't heard from you in a while..." after 5
 //   assistant messages with no visible text. pi decides what the model is told; the
 //   message is not in pi's history and the user never sees it.
+// - CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off: on Haiku 5.5, Sonnet 4.6 and older models
+//   (or any model a server flag picks), CC adds a "<total_tokens>N tokens left" line
+//   to the system prompt and a countdown after every prompt and tool result, a task
+//   budget pi never set. A resumed session keeps the countdowns it already has.
 // - CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH=16384: CC cuts MCP tool descriptions
 //   mid-sentence at 4096 chars (16384 for tools loaded through tool search), so long
 //   pi tools lost their tail; pi's own providers send them whole. 16384 is CC's own
@@ -39,6 +43,7 @@ export const CC_CHILD_ENV = {
 	CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
 	CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "1",
 	CLAUDE_CODE_SILENT_TURN_REMINDER: "0",
+	CLAUDE_CODE_TOTAL_TOKENS_REMINDER: "off",
 	CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH: "16384",
 } as const;
 

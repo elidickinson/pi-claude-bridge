@@ -141,6 +141,7 @@ export function createToolServer(name: string, tools: McpToolDef[]) {
 	const byName = new Map(tools.map((tool) => [tool.name, tool]));
 	for (const tool of tools) assertObjectSchema(tool);
 
+	// Keep this synchronous: inline resumes rely on it (see "await-initialize" in index.ts, #306).
 	server.server.setRequestHandler(ListToolsRequestSchema, () => ({
 		tools: tools.map((tool) => {
 			const { schema, note } = flattenRootCombinators(tool.inputSchema as Record<string, unknown>);
