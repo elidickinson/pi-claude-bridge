@@ -179,10 +179,11 @@ describe("consumeQuery forwarding rate_limit_event", () => {
 			__test.setPiUI(null);
 		}
 
+		const at = (resetsAt) => new Date(resetsAt * 1000).toLocaleTimeString();
 		assert.deepEqual(notices, [
-			"Claude rate limit warning: 88% used (five_hour)",
-			"Claude rate limit warning: 85% used (seven_day)",
-			"Claude rate limit warning: 80% used (seven_day)",
+			`Claude rate limit warning: 88% used (five_hour) — resets at ${at(1791580200)}`,
+			`Claude rate limit warning: 85% used (seven_day) — resets at ${at(weeklyReset)}`,
+			`Claude rate limit warning: 80% used (seven_day) — resets at ${at(weeklyReset + 7 * 86400)}`,
 		]);
 	});
 
@@ -332,5 +333,123 @@ describe("delivery to the provider call that owns the stream", () => {
 
 		assert.ok(!second.some((e) => e.startsWith("usage")), `the next query hears nothing from the aborted one: ${second}`);
 		assert.equal(second.at(-1), "done");
+	});
+});
+
+describe("provider.stopAtPlanLimit", () => {
+	const event = (rate_limit_info) => ({ type: "rate_limit_event", rate_limit_info });
+	// The plan window is used up and Extra Usage is serving (and billing) the request.
+	const served = (resetsAt) => event({ status: "rejected", resetsAt, rateLimitType: "five_hour", overageStatus: "allowed", isUsingOverage: true, overageInUse: true });
+	const afterIt = { type: "result", subtype: "success", is_error: false, result: "kept going on Extra Usage" };
+	const opus = { ...fixtureModel, id: "claude-opus-5-5" };
+
+	async function run(messages, model = opus) {
+		const c = new QueryContext();
+		c.currentPiStream = { push: () => {}, end: () => {} };
+		c.currentOnResponse = () => {};
+		c.resetTurnState(model);
+		async function* stream() { for (const m of messages) yield m; }
+		await __test.consumeQuery(stream(), new Map(), model, () => false, c);
+		return c;
+	}
+	async function nextCall(model = opus) {
+		const stream = __test.streamClaudeAgentSdk(model, { messages: [{ role: "user", content: "hi", timestamp: 0 }] }, {});
+		for await (const e of stream) if (e.type === "error") return e.error;
+		return undefined;
+	}
+	const inAnHour = () => Math.floor(Date.now() / 1000) + 3600;
+
+	afterEach(() => {
+		__test.resetRateLimitWarn();
+		__test.setProviderSettings({});
+		__test.setPiUI(null);
+	});
+
+	it("ends the turn with a rate-limit error instead of billing Extra Usage, and refuses until the reset", async () => {
+		__test.setProviderSettings({ stopAtPlanLimit: true });
+		__test.setPiUI({ notify: () => {} });
+		const c = await run([served(inAnHour()), afterIt]);
+
+		assert.equal(c.turnOutput.stopReason, "error");
+		assert.match(c.turnOutput.errorMessage, /rate\s*limit/i);
+		assert.match(c.turnOutput.errorMessage, /five_hour/);
+		const refused = await nextCall();
+		assert.equal(refused?.stopReason, "error");
+		assert.match(refused.errorMessage, /stopAtPlanLimit/);
+	});
+
+	it("a fresh process refuses from its first request when another one saved the used-up window", async () => {
+		__test.setProviderSettings({ stopAtPlanLimit: true });
+		__test.setPiUI({ notify: () => {} });
+		await run([served(inAnHour()), afterIt]); // one process sees Extra Usage serving the window and saves it
+		__test.forgetPlanLimitInMemory(); // a new process: the saved file stays, nothing in memory
+		const refused = await nextCall();
+		assert.equal(refused?.stopReason, "error", "refused before any request was sent");
+		assert.match(refused.errorMessage, /stopAtPlanLimit/);
+	});
+
+	it("a saved window that has already reset doesn't block a fresh process", async () => {
+		const { writeFileSync, mkdirSync } = await import("node:fs");
+		const { join } = await import("node:path");
+		const dir = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "plan-limit.json"), JSON.stringify({ info: { rateLimitType: "five_hour" }, until: Date.now() - 1000 }));
+		__test.setProviderSettings({ stopAtPlanLimit: true });
+		const refusedOrStarted = await Promise.race([nextCall().then((e) => e?.errorMessage ?? ""), new Promise((r) => setTimeout(() => r("started"), 200))]);
+		assert.doesNotMatch(String(refusedOrStarted), /stopAtPlanLimit/);
+	});
+
+	it("lets requests through again once the window has reset", async () => {
+		__test.setProviderSettings({ stopAtPlanLimit: true });
+		__test.setPiUI({ notify: () => {} });
+		await run([served(Math.floor(Date.now() / 1000) - 1)]);
+		// No refusal: the call goes on to start Claude Code, which this test doesn't stub, so stop at the route.
+		const refusedOrStarted = await Promise.race([nextCall().then((e) => e?.errorMessage ?? ""), new Promise((r) => setTimeout(() => r("started"), 200))]);
+		assert.doesNotMatch(String(refusedOrStarted), /stopAtPlanLimit/);
+	});
+
+	it("without a reset time, refuses for a short while rather than until an unknown time", async () => {
+		__test.setProviderSettings({ stopAtPlanLimit: true });
+		__test.setPiUI({ notify: () => {} });
+		await run([served(undefined)]);
+		const refused = await nextCall();
+		assert.match(refused.errorMessage, /stopAtPlanLimit/);
+		assert.doesNotMatch(refused.errorMessage, /— resets \d/, "no reset time is invented");
+	});
+
+	it("is off by default: Claude Code's own behaviour, billed to Extra Usage with a warning", async () => {
+		const notices = [];
+		__test.setPiUI({ notify: (m) => notices.push(m) });
+		const c = await run([served(inAnHour()), afterIt]);
+		assert.notEqual(c.turnOutput.stopReason, "error");
+		assert.ok(notices.some((n) => n.includes("billed to Extra Usage")), notices.join("\n"));
+	});
+
+	it("a model in stopAtPlanLimitExcept carries on to Extra Usage; other models still stop", async () => {
+		const mythos = { ...fixtureModel, id: "claude-mythos-5-2" };
+		__test.setProviderSettings({ stopAtPlanLimit: true, stopAtPlanLimitExcept: ["claude-mythos-*"] });
+		__test.setPiUI({ notify: () => {} });
+		const c = await run([served(inAnHour()), afterIt], mythos);
+		assert.notEqual(c.turnOutput.stopReason, "error", "Mythos kept going on Extra Usage");
+		const opusTurn = await run([served(inAnHour()), afterIt]);
+		assert.equal(opusTurn.turnOutput.stopReason, "error", "Opus still stops");
+		// The window Opus saved refuses Opus but not Mythos, in this process and in a fresh one.
+		assert.match((await nextCall())?.errorMessage ?? "", /stopAtPlanLimit/);
+		const started = () => Promise.race([nextCall(mythos).then((e) => e?.errorMessage ?? ""), new Promise((r) => setTimeout(() => r("started"), 200))]);
+		assert.doesNotMatch(String(await started()), /stopAtPlanLimit/);
+		__test.forgetPlanLimitInMemory();
+		assert.doesNotMatch(String(await started()), /stopAtPlanLimit/);
+		// An exact id matches only itself.
+		__test.setProviderSettings({ stopAtPlanLimit: true, stopAtPlanLimitExcept: ["claude-mythos-5-1"] });
+		assert.match((await nextCall(mythos))?.errorMessage ?? "", /stopAtPlanLimit/);
+	});
+
+	it("stops only a used-up window that Extra Usage is serving", async () => {
+		__test.setProviderSettings({ stopAtPlanLimit: true });
+		__test.setPiUI({ notify: () => {} });
+		// Rejected but not served from Extra Usage: Claude Code fails the request itself, named as before.
+		const plain = await run([event({ status: "rejected", resetsAt: inAnHour(), rateLimitType: "five_hour", isUsingOverage: false }), afterIt]);
+		assert.notEqual(plain.turnOutput.stopReason, "error");
+		assert.equal(await Promise.race([nextCall().then((e) => e?.errorMessage ?? ""), new Promise((r) => setTimeout(() => r("started"), 200))]).then((m) => /stopAtPlanLimit/.test(String(m))), false);
 	});
 });
