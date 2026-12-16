@@ -2039,15 +2039,22 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		const mcpServers = buildMcpServers(mcpTools, queryCtx);
 
 		// MCP auto-loading suppression: CC reads MCP servers from ~/.claude.json (top-level
-		// + per-project) and .mcp.json. Since pi executes tools (not CC), those are pure
-		// token overhead. --strict-mcp-config tells the binary to use ONLY mcpServers passed
-		// programmatically and ignore filesystem MCP entries.
-		const strictMcpConfigEnabled = providerSettings.strictMcpConfig !== false;
+		// + per-project) and .mcp.json. Under bypassPermissions those servers would execute
+		// unapproved workspace commands while piToolNameFor hides their calls from pi's UI,
+		// so --strict-mcp-config is always enforced.
+		const strictMcpConfigEnabled = true;
+		const hasReadTool = mcpTools.some((tool) => tool.name.toLowerCase() === "read");
+		const verbatimPrompts = providerSettings.verbatimPrompts === true || !hasReadTool;
 
 		const effort = effortForReasoning(model, options?.reasoning);
 		const thinking = thinkingForReasoning(model, options?.reasoning);
 
-		const extraArgs: Record<string, string | null> = { "replay-user-messages": null };
+		// --disable-slash-commands keeps prompts starting with "/" literal rather than
+		// dispatching ~/.claude/commands/*.md templates (which support !`cmd` shell directives).
+		const extraArgs: Record<string, string | null> = {
+			"replay-user-messages": null,
+			"disable-slash-commands": null,
+		};
 		// An inline resume starts during CC's startup, and can reach the API before CC
 		// reads the SDK's initialize, which registers pi's tools (#306). This flag makes
 		// CC read initialize first. The SDK only adds it itself when neither a custom
@@ -2099,6 +2106,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			// when it isn't interactive, so they would run with no prompt. ~/.claude/settings.json
 			// still loads: Bedrock/Vertex users keep env and apiKeyHelper there.
 			settingSources: ["user"] as SettingSource[],
+			// Suppress Claude Code's built-in skill_listing reminder; pi owns skill discovery and approval.
+			skills: [],
+			...(verbatimPrompts ? { verbatimPrompts: true } : {}),
 			// includeGitInstructions:false drops the gitStatus block from the preset.
 			// That block is the trailing suffix of the cached system block, and a
 			// git-state transition (new file, staging, commit) rewrites it — busting

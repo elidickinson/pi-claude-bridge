@@ -1,0 +1,6 @@
+name = "provider_query_isolation_formal"
+version = "0.1.0"
+defaultTargets = ["ProviderQueryIsolation"]
+
+[[lean_lib]]
+name = "ProviderQueryIsolation"
