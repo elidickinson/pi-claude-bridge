@@ -4,6 +4,7 @@ import type { Message as PiMessage } from "@earendil-works/pi-ai";
 import { repairWithOrigin, type Session, type ContentBlock, type ToolResultBlock, type UserContentBlock } from "cc-session-io";
 import { convertPiMessages } from "./convert.js";
 import { digestMessage, digestMessages } from "./message-digests.js";
+import { NARRATION_KIND, signatureBlockKind } from "./narration.js";
 import { placeCarriedAttachments, type CarriedAttachment } from "./attachments.js";
 
 export interface Recording {
@@ -61,9 +62,11 @@ export function compareHistory(priors: readonly PiMessage[], recorded: Recording
 
 /** Claude Code drops an assistant reply with no visible text and no tool call
  * when it loads a transcript, so the bridge never cuts or resumes at one.
- * Takes pi's blocks (`toolCall`) or Claude Code's (`tool_use`). */
-export function visibleReply(blocks: readonly { type: string; text?: string }[]): boolean {
-	return blocks.some((b) => (b.type === "text" && !!b.text?.trim()) || b.type === "toolCall" || b.type === "tool_use");
+ * Takes pi's blocks (`toolCall`) or Claude Code's (`tool_use`). A progress update
+ * pi holds as text is a thinking block in Claude Code's record (see narration.ts). */
+export function visibleReply(blocks: readonly { type: string; text?: string; textSignature?: string }[]): boolean {
+	return blocks.some((b) => (b.type === "text" && !!b.text?.trim() && signatureBlockKind(b.textSignature) !== NARRATION_KIND)
+		|| b.type === "toolCall" || b.type === "tool_use");
 }
 
 function updatePendingTools(pending: Set<string>, message: PiMessage): void {
