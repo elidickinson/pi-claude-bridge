@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Add: `provider.waitForUsageReset` waits out a subscription limit** — Off by default. When on, the bridge retries a turn that fails on a subscription limit after the limit resets, as Claude Code's own auto-continue does.
+
 ## 0.13.3 — 2026-12-09
 
 - **Fix: the turn after an abort no longer starts without pi's tools (#306)** — After an aborted tool call, a restart or a compaction, Claude Code could send the next prompt before registering pi's tools, so the model couldn't call any. Thanks @Zikoat and @Termina1.
