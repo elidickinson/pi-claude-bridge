@@ -6,6 +6,8 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 const { __test } = await import("../src/index.js");
 const { activateWithMockPi } = await import("./lib/mock-pi.mjs");
@@ -59,9 +61,17 @@ describe("Claude Code child environment", () => {
 		assert.deepEqual(env, { ...kept, HTTPS_PROXY: "http://proxy", ...__test.CC_CHILD_ENV });
 	});
 
-	it("refuses a provider env that would move Claude Code's session files", () => {
-		assert.throws(() => __test.ccChildEnv({ CLAUDE_CONFIG_DIR: "/elsewhere" }, config), /CLAUDE_CONFIG_DIR/);
+	it("refuses a provider env that would move the bridge's own state", () => {
 		assert.throws(() => __test.ccChildEnv({ home: "/elsewhere" }, config), /home/);
+		assert.throws(() => __test.ccChildEnv({ USERPROFILE: "/elsewhere" }, config), /USERPROFILE/);
+	});
+
+	it("lets a provider env pick Claude Code's config dir, and the bridge reads sessions from the same one", () => {
+		assert.equal(__test.ccChildEnv({ CLAUDE_CONFIG_DIR: "/work" }, config).CLAUDE_CONFIG_DIR, "/work");
+		assert.equal(__test.ccConfigDir({ CLAUDE_CONFIG_DIR: "/work" }, config), "/work");
+		assert.equal(__test.ccConfigDir({}, config), "/cfg");
+		assert.equal(__test.ccConfigDir({ CLAUDE_CONFIG_DIR: "" }, config), join(homedir(), ".claude"), "empty unsets it, as in the child");
+		assert.equal(__test.ccConfigDir({}, {}), join(homedir(), ".claude"));
 	});
 
 	it("passes the request's env to the isolated summary query", async () => {

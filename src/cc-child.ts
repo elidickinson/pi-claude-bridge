@@ -3,6 +3,8 @@
 
 import type { EffortLevel, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { createRequire } from "node:module";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 // Applied to every Claude Code subprocess the bridge spawns — provider and compact
 // summary. One place, so a guard is added once rather than twice, and so a missing
@@ -61,7 +63,16 @@ const PARENT_SESSION_VARS = [
 
 // The bridge reads and writes Claude Code's session files through pi's own values of
 // these, so a child pointed elsewhere would resume a session the bridge never wrote.
-const SESSION_STORAGE_VARS = ["CLAUDE_CONFIG_DIR", "HOME", "USERPROFILE"];
+// CLAUDE_CONFIG_DIR is not here: the bridge follows it per request (ccConfigDir).
+const SESSION_STORAGE_VARS = ["HOME", "USERPROFILE"];
+
+// Where Claude Code keeps this request's sessions: the provider env's CLAUDE_CONFIG_DIR
+// when it sets one (an empty value unsets it), else pi's own. Always a concrete path,
+// since cc-session-io would otherwise fall back to pi's own value.
+export function ccConfigDir(overrides: Record<string, string> = {}, parent: NodeJS.ProcessEnv = process.env): string {
+	const dir = Object.hasOwn(overrides, "CLAUDE_CONFIG_DIR") ? overrides.CLAUDE_CONFIG_DIR : parent.CLAUDE_CONFIG_DIR;
+	return dir || join(homedir(), ".claude");
+}
 
 // Environment for every Claude Code subprocess. Config (ANTHROPIC_*, CLAUDE_CONFIG_DIR,
 // CLAUDE_CODE_USE_BEDROCK, ...) always passes through; parent-session markers are
