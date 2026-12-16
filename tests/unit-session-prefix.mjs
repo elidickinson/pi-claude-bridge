@@ -206,6 +206,22 @@ it("cut resolution accepts direct later-turn steer UUIDs and absorbed source_uui
 	assert.throws(() => resolveCut(records, "missing"), /absent/);
 });
 
+it("a cut at a prompt keeps a second attachment hanging off the same parent", () => {
+	const session = createSession({ projectPath: root });
+	const prompt = session.addUserMessage("prompt");
+	session.save();
+	const record = (uuid, parentUuid, type, extra) => JSON.stringify({ type, uuid, parentUuid, sessionId: session.sessionId, timestamp: new Date().toISOString(), ...extra }) + "\n";
+	appendFileSync(session.jsonlPath,
+		record("att-on-chain", prompt, "attachment", { attachment: { type: "file", filename: "notes.md" } })
+		+ record("att-sibling", prompt, "attachment", { attachment: { type: "skill_listing", skills: [] } })
+		+ record("turn-meta", "att-on-chain", "system", { subtype: "turn_duration" })
+		+ record("reply", "att-on-chain", "assistant", { message: { role: "assistant", content: [{ type: "text", text: "answer" }] } }));
+	const records = readTranscript({ ccSessionId: session.sessionId, cwd: root });
+	const cut = resolveCut(records, prompt);
+	assert.equal(cut.uuid, "att-on-chain", "the suffix still links to a record on the primary chain");
+	assert.equal(records[cut.index].uuid, "att-sibling", "the sibling attachment stays inside the cut, and an off-path system record beside it does not");
+});
+
 
 it("a replay acknowledged before result frames retains its later-on-disk steer between parallel pi results", () => {
 	const prompt = user("parallel"), call = assistant([tool("X"), tool("Y")]), rx = result("X"), steer = user("steer"), ry = result("Y");

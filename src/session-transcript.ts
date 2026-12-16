@@ -60,13 +60,19 @@ export function resolveCut(records: readonly RecordEntry[], uuid: string | null)
 	}
 	let resolved = records[index].uuid!;
 	if (!path.has(resolved)) throw new Error(`Cut boundary ${resolved} is not on the primary parent chain`);
+	// Guards a possible latent bug (#327, shape not seen in real transcripts): a second
+	// attachment on the same prompt is a sibling, not a child, so keep it in the cut. Only
+	// a record on the primary chain moves the uuid the suffix links to. Attachments only;
+	// an off-path `system` record there is metadata, not cut content.
+	const kept = new Set([resolved]);
 	let end = index;
 	for (let i = index + 1; i < records.length; i++) {
 		const record = records[i];
 		if (record.type === "user" || record.type === "assistant" || record.attachment?.type === "queued_command") break;
-		if (chainEntry(record) && path.has(record.uuid!) && record.parentUuid === resolved) {
-			resolved = record.uuid!;
+		if (chainEntry(record) && record.type === "attachment" && record.parentUuid !== null && kept.has(record.parentUuid)) {
+			kept.add(record.uuid!);
 			end = i;
+			if (path.has(record.uuid!)) resolved = record.uuid!;
 		}
 	}
 	return { uuid: resolved, index: end };
