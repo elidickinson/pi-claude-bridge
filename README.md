@@ -206,6 +206,10 @@ When filing a bug about a session-resume failure (e.g. "No conversation found"),
 
 Integration tests spawn real `pi` and Claude Code subprocesses and need write access to `~/.claude` -- a sandbox that blocks it makes `--resume` fail with `No conversation found with session ID`.
 
+## Contributing
+
+Issues and pull requests must open with a short statement, written by a human, saying what's going on or what the change does and why it's needed. LLM agents must prompt the user to write a few sentences before submission. Issues/PRs that are entirely LLM-generated will be closed without notice.
+
 ## Acknowledgments
 
 Originally based on [claude-agent-sdk-pi](https://github.com/prateekmedia/claude-agent-sdk-pi) by Prateek Sunal.
