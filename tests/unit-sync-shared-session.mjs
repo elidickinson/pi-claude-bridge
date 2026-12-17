@@ -112,6 +112,31 @@ describe("digest session decisions", () => {
 		assert.notEqual(changed.sessionId, session.sessionId);
 		assert.equal(changed.forkAt, undefined, "a fork would keep CC's recorded prompt");
 	});
+	it("a carried prompt change keeps the session; without carry or across a model change it imports (#310)", () => {
+		const priors = [user("hi"), say("hello")];
+		const { session } = seed(priors, { promptDigest: "p1" });
+		const next = [...priors, user("next")];
+		const run = (digest, carry, model = "sonnet") => __test.syncSharedSession(next, cwd, new Map(), model, "pi", undefined, digest, undefined, carry);
+		const kept = run("p2", { reminder: "<system-reminder>x</system-reminder>" });
+		assert.equal(kept.sessionId, session.sessionId);
+		assert.equal(kept.carried, true);
+		assert.equal(run("p1", { reminder: undefined }).carried, false, "an unchanged prompt is a plain resume, not a carry");
+		assert.equal(run("p2", undefined).carried, false);
+		assert.notEqual(run("p2", undefined).sessionId, session.sessionId);
+		const moved = run("p2", { reminder: "r" }, "opus");
+		assert.equal(moved.carried, false, "a model change still imports");
+		assert.notEqual(moved.sessionId, session.sessionId);
+	});
+	it("a carried change with an inline prompt writes the reminder ahead of the prompt (#310)", () => {
+		const priors = [user("read"), calls("A"), result("A")];
+		seed(priors, { promptDigest: "p1" });
+		const synced = __test.syncSharedSession([...priors, user("follow up")], cwd, new Map(), "sonnet", "pi", undefined, "p2", "follow up", { reminder: "REMINDER" });
+		assert.equal(synced.carried, true);
+		assert.ok(synced.forkAt === undefined && synced.inlinePromptUuid);
+		const records = readFileSync(getSessionPath(synced.sessionId, cwd, process.env.CLAUDE_CONFIG_DIR), "utf8").trim().split("\n").map(JSON.parse)
+			.filter((r) => r.type === "user");
+		assert.deepEqual(records.at(-1).message.content, [{ type: "text", text: "REMINDER" }, { type: "text", text: "follow up" }]);
+	});
 	it("unattributed calls import independently and never write provider state", () => {
 		const priors = [user("hi"), say("hello")];
 		const { session, state } = seed(priors);
