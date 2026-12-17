@@ -26,7 +26,7 @@ import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
 import { forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, summarySessionFor } from "./session-cwd.js";
 import { updateUsage, type SdkUsage } from "./usage.js";
-import { rateLimitResponse } from "./rate-limit.js";
+import { rateLimitResponse, type RateLimitInfo } from "./rate-limit.js";
 import { BRIDGE_VERSION, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId, traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict } from "./cache-trace.js";
 import { DEBUG, debug, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
 import { bundledClaudeExecutable, CC_CHILD_ENV, ccChildEnv, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText } from "./cc-child.js";
@@ -757,6 +757,7 @@ export const __test = {
 	},
 	resetRateLimitWarn() {
 		rateLimitWarnings.clear();
+		rateLimitRejections.clear();
 		warnedUnplannedOverage = false;
 	},
 	toBridgeContext,
@@ -844,7 +845,36 @@ let askClaudeWarningShown = false;
 
 // Share notice dedupe across queries and sessions, but track each plan window separately.
 const rateLimitWarnings = new Map<string | undefined, { resetsAt?: number; step: number; threshold?: number }>();
+// Limits reported as rejected, with their reset time, until they come back allowed.
+const rateLimitRejections = new Map<string, number | undefined>();
 let warnedUnplannedOverage = false;
+
+const laterWindow = (resetsAt: number | undefined, known: number | undefined): boolean =>
+	resetsAt !== undefined && known !== undefined && resetsAt > known;
+
+/** Tell the host once that a limit it was warned about, or refused by, has lifted, so a
+ *  status chip can go away. `allowed` for the same window is not enough on its own: Claude
+ *  Code drops a pace-based warning to "allowed" mid-window, while usage is still high. */
+function notifyClearedRateLimits(info: RateLimitInfo): void {
+	const cleared = new Set<string>();
+	const { status, rateLimitType: type, resetsAt } = info;
+	if (type && status !== "rejected" && rateLimitRejections.has(type)) cleared.add(type);
+	const warned = type ? rateLimitWarnings.get(type) : undefined;
+	if (type && warned && status === "allowed"
+		&& (resetsAt === undefined || warned.resetsAt === undefined || resetsAt > warned.resetsAt)) cleared.add(type);
+	if (type && warned && status === "allowed_warning" && laterWindow(resetsAt, warned.resetsAt)) cleared.add(type);
+	// Other windows roll over too while a different one is the event's representative claim.
+	for (const [window, reading] of Object.entries(info.unifiedWindows ?? {})) {
+		const known = rateLimitWarnings.has(window) ? rateLimitWarnings.get(window)?.resetsAt : rateLimitRejections.get(window);
+		if (laterWindow(reading?.resetsAt, known)) cleared.add(window);
+	}
+	for (const window of cleared) {
+		rateLimitRejections.delete(window);
+		// A warning in the new window is recorded afresh by the caller.
+		rateLimitWarnings.delete(window);
+		piUI?.notify(`Claude rate limit cleared (${window})`, "info");
+	}
+}
 
 /** Close every query a shutting-down pi session still holds, keeping its progress
  *  for a later resume. Scoped to that session: subagents run in the parent's
@@ -1587,9 +1617,11 @@ async function consumeQuery(
 				warnedUnplannedOverage = true;
 				piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
 			}
+			if (info) notifyClearedRateLimits(info);
 			if (info?.status === "rejected") {
 				// Held so the failure Claude Code sends next can be named as a rate limit.
 				queryCtx.rateLimitRejection = info;
+				if (info.rateLimitType) rateLimitRejections.set(info.rateLimitType, info.resetsAt);
 				// resetsAt is Unix seconds, not milliseconds.
 				const resetsAt = info.resetsAt ? new Date(info.resetsAt * 1000).toLocaleTimeString() : undefined;
 				// isUsingOverage: the plan limit is hit but Extra Usage is serving (and billing) requests.
@@ -1605,7 +1637,9 @@ async function consumeQuery(
 				const rolledOver = resetsAt !== undefined && previous?.resetsAt !== undefined && resetsAt !== previous.resetsAt;
 				if (!previous || rolledOver || step > previous.step || threshold !== previous.threshold) {
 					rateLimitWarnings.set(rateLimitType, { resetsAt: resetsAt ?? previous?.resetsAt, step, threshold });
-					piUI?.notify(`Claude rate limit warning: ${percent}% used (${rateLimitType ?? ""})`, "warning");
+					// resetsAt is Unix seconds. Hosts expire a warning chip by this time (#330).
+					const resets = resetsAt ? ` — resets at ${new Date(resetsAt * 1000).toLocaleTimeString()}` : "";
+					piUI?.notify(`Claude rate limit warning: ${percent}% used (${rateLimitType ?? ""})${resets}`, "warning");
 				} else {
 					previous.resetsAt ??= resetsAt;
 				}
