@@ -59,11 +59,15 @@ export function compareHistory(priors: readonly PiMessage[], recorded: Recording
 	return { commonPrefix, cutCount, equal: commonPrefix === priors.length && commonPrefix === recorded.digests.length };
 }
 
-/** Claude Code drops an assistant reply with no visible text and no tool call
- * when it loads a transcript, so the bridge never cuts or resumes at one.
- * Takes pi's blocks (`toolCall`) or Claude Code's (`tool_use`). */
+/** Text Claude Code treats as empty: its own placeholders (2.1.321: qf, oRt). */
+const PLACEHOLDER_TEXT = new Set(["", "(no content)", "[Empty text removed]"]);
+
+/** Claude Code drops an assistant record with no block its AQs counts visible
+ * when it loads a transcript, so the bridge never cuts or resumes at one: a
+ * block is visible unless it is thinking or placeholder text. Takes pi's
+ * blocks or Claude Code's. */
 export function visibleReply(blocks: readonly { type: string; text?: string }[]): boolean {
-	return blocks.some((b) => (b.type === "text" && !!b.text?.trim()) || b.type === "toolCall" || b.type === "tool_use");
+	return blocks.some((b) => b.type !== "thinking" && b.type !== "redacted_thinking" && (b.type !== "text" || !PLACEHOLDER_TEXT.has((b.text ?? "").trim())));
 }
 
 function updatePendingTools(pending: Set<string>, message: PiMessage): void {

@@ -7,7 +7,7 @@ import { dirname } from "node:path";
 import type { Message as PiMessage } from "@earendil-works/pi-ai";
 import { sanitizeToolId } from "./convert.js";
 import { digestMessage } from "./message-digests.js";
-import { validateRecording, type Recording, type SessionState } from "./session-sync.js";
+import { validateRecording, visibleReply, type Recording, type SessionState } from "./session-sync.js";
 
 const AUDIT = new Set(["api-request", "api-request-shape", "api-request-blob"]);
 type RecordEntry = JsonlRecord & { uuid?: string; parentUuid?: string | null; attachment?: { type: string; source_uuid?: string } };
@@ -48,6 +48,20 @@ function boundaryIndex(records: readonly RecordEntry[], uuid: string | null): nu
 	return index;
 }
 
+/** An assistant record CC drops on load. */
+function hidden(record: RecordEntry): boolean {
+	const content = (record as { message?: { content?: unknown } }).message?.content;
+	return record.type === "assistant" && !(Array.isArray(content) && visibleReply(content));
+}
+
+/** Whether the record an anchor names is gone from the file or one CC drops on
+ *  load. Reuse and resume judge the record itself, so an absent one counts as
+ *  hidden and the caller rebuilds. */
+export function hiddenAt(records: readonly RecordEntry[], uuid: string | null): boolean {
+	const index = uuid ? findBoundary(records, uuid) : -1;
+	return index < 0 || hidden(records[index]);
+}
+
 export function resolveCut(records: readonly RecordEntry[], uuid: string | null): { uuid: string; index: number } {
 	const index = boundaryIndex(records, uuid);
 	const byUuid = new Map(records.filter(chainEntry).map((r) => [r.uuid!, r]));
@@ -79,12 +93,19 @@ export function resolveCut(records: readonly RecordEntry[], uuid: string | null)
 }
 
 /** Live result/replay order can differ from disk order. Retain all anchors
- * of the logical prefix, not just the last slot's own UUID. */
-export function resolveRecordingCut(records: readonly RecordEntry[], recorded: Recording, count: number): { uuid: string; index: number } {
+ * of the logical prefix, not just the last slot's own UUID. Undefined when the
+ * cut would name a record CC drops on load: the caller must rebuild. */
+export function resolveRecordingCut(records: readonly RecordEntry[], recorded: Recording, count: number): { uuid: string; index: number } | undefined {
 	validateRecording(recorded);
 	if (!count || count > recorded.digests.length || !recorded.cuttable[count - 1]) throw new Error(`Invalid session cut count ${count}`);
-	const retained = recorded.uuids.slice(0, count).filter((uuid): uuid is string => uuid !== null);
-	const index = Math.max(...retained.map((uuid) => boundaryIndex(records, uuid)));
+	// An anchor can name a record CC dropped when it wrote this file (#311). An
+	// earlier one cannot be inside the cut, and a missing cut record means the
+	// file CC would load no longer holds the prefix: rebuild.
+	const retained = recorded.uuids.slice(0, count - 1).filter((uuid): uuid is string => uuid !== null);
+	const cutIndex = findBoundary(records, recorded.uuids[count - 1]);
+	if (cutIndex < 0) return undefined;
+	const index = Math.max(cutIndex, ...retained.map((uuid) => findBoundary(records, uuid)));
+	if (hidden(records[index])) return undefined;
 	const cut = resolveCut(records, records[index].uuid!);
 	// A later anchor absent from the file (a torn final append) cannot be inside the cut.
 	for (const uuid of recorded.uuids.slice(count)) {
