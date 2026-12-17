@@ -78,13 +78,18 @@ interface SessionRegistry {
 	/** Real pi session ids this process has read or written state for. */
 	known: Set<string>;
 	writers: Map<string, Promise<void>>;
+	/** Shared across module instances so agent_start on a worktree instance clears
+	 *  rejections recorded by the serving instance (#218). */
+	rejectedToolCalls?: Map<string | null, { toolCallId: string; error: string }>;
 }
 const sessionRegistry: SessionRegistry = ((globalThis as Record<symbol, unknown>)[SESSION_REGISTRY_KEY] as SessionRegistry | undefined)
-	?? { states: new Map(), loaded: new Set(), known: new Set(), writers: new Map() };
+	?? { states: new Map(), loaded: new Set(), known: new Set(), writers: new Map(), rejectedToolCalls: new Map() };
+sessionRegistry.rejectedToolCalls ??= new Map();
 (globalThis as Record<symbol, unknown>)[SESSION_REGISTRY_KEY] = sessionRegistry;
 const sharedSessions = sessionRegistry.states;
 const loadedSessionStates = sessionRegistry.loaded;
 const knownSessionIds = sessionRegistry.known;
+const rejectedToolCalls = sessionRegistry.rejectedToolCalls;
 
 /** The mirror for `piSessionId`, or null when this session has none yet. A pi
  *  session reads its persisted pointer on first use (restart, /reload).
@@ -191,6 +196,20 @@ markRebuildHooks.add(markRebuildForSession);
 function sponsorMarkRebuildForSession(piSession: string | null, event: string): void {
 	for (const hook of markRebuildHooks) hook(piSession, event);
 }
+
+const CLOSE_SESSION_HOOKS_KEY = Symbol.for("claude-bridge:closeSessionHooks");
+type CloseSessionHook = (piSessionId: string) => void;
+const closeSessionHooks: Set<CloseSessionHook> =
+	((globalThis as Record<symbol, unknown>)[CLOSE_SESSION_HOOKS_KEY] as Set<CloseSessionHook> | undefined) ?? new Set();
+(globalThis as Record<symbol, unknown>)[CLOSE_SESSION_HOOKS_KEY] = closeSessionHooks;
+
+function sponsorCloseSessionQueries(piSessionId: string): void {
+	for (const hook of closeSessionHooks) hook(piSessionId);
+}
+
+/** Sessions currently open against this module instance, so a subagent's
+ *  session_shutdown never drops ACTIVE_STREAM_SIMPLE_KEY while the parent session lives. */
+const liveSessions = new Set<string>();
 
 // Pi doesn't pass tool results directly — it appends them to the context and calls
 // the provider again. Thin wrapper over extract-tool-results.js that adds per-turn
@@ -726,6 +745,13 @@ export const __test = {
 			setSessionStateFor(piSessionId, null);
 			deleteSessionState(piSessionId);
 		}
+		if (piSessionId === undefined) {
+			rejectedToolCalls.clear();
+			liveSessions.clear();
+		} else {
+			rejectedToolCalls.delete(piSessionId);
+			liveSessions.delete(piSessionId);
+		}
 		historyRewrittenBySession.clear();
 		sentTurns.clear();
 	},
@@ -868,6 +894,8 @@ function closeSessionQueries(piSessionId: string): void {
 		discardRewrittenQuery(c);
 	}
 }
+
+closeSessionHooks.add(closeSessionQueries);
 
 /** The parked query of this pi session that these results answer. Tool-call ids
  *  repeat across sessions whenever one copies another's history (a fork, a worker
@@ -1455,9 +1483,7 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 	if (c.turnSawToolCall && c.currentPiStream && c.turnOutput) endToolUseTurn(c);
 }
 
-/** Errors of queries that ended on a tool call Claude Code rejected while pi was
- *  running it, by pi session. That session's next provider call takes its entry. */
-const rejectedToolCalls = new Map<string | null, { toolCallId: string; error: string }>();
+
 
 /** Claude Code's own tool_result for a call of the current message that never
  *  reached our MCP handler: CC rejected it (a permission rule, a hook, input
@@ -1804,9 +1830,16 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	traceInput(traceCallId, sourceContext, context, model, options);
 
 	// Pi's compaction, branch-summary and bug-report calls use cacheRetention:"none"
-	// in completeSummarization. Their prompts are one-off, so route them to an isolated
-	// persistSession:false CC process without session sync.
-	if (options?.cacheRetention === "none") {
+	// in completeSummarization with a single text-only user message and no tools.
+	// Verify that one-off shape so setting PI_CACHE_RETENTION=none on a regular
+	// multi-turn, tool-using, or image-bearing conversation never drops history, tools, or images.
+	const [onlyMessage, ...restMessages] = context.messages;
+	const isOneOffSummary = options?.cacheRetention === "none"
+		&& !context.tools?.length
+		&& restMessages.length === 0
+		&& onlyMessage?.role === "user"
+		&& (typeof onlyMessage.content === "string" || onlyMessage.content.every((block) => block.type === "text"));
+	if (isOneOffSummary) {
 		debug(`provider: one-off summarizer call (cacheRetention none) routed to isolated summary, msgs=${context.messages.length}`);
 		traceEvent("route", { callId: traceCallId, route: "isolated-summary" });
 		return isolatedStreamFn(model, context, options, traceCallId);
@@ -2339,15 +2372,16 @@ export default function (pi: ExtensionAPI) {
 		console.error("claude-bridge: no models available from pi-ai's anthropic catalog — update @earendil-works/pi-ai (requires >=1.5.1)");
 	}
 
-	// Pi session lifecycle events: drop the stream registration
+	// Pi session lifecycle events: drop the stream registration only when no sessions
+	// or parked queries remain on this module instance. Clearing on session_start or
+	// when a subagent shuts down allowed a fresh worktree instance to clobber the
+	// parent's active streamSimple registration while the parent query sat parked.
 	const clearSession = (event: string) => {
-		// Mirrors and rewrite marks stay: each is keyed by its own pi session id,
-		// so switching sessions or another session's shutdown erases none of them.
 		debug(`${event}: retaining ${sharedSessions.size} shared session${sharedSessions.size === 1 ? "" : "s"}`);
-
-		// Clear the global streamSimple if this instance registered it.
-		// This allows /reload to work — the old instance clears the flag so
-		// the new instance can register fresh without wrapping stale state.
+		if (liveSessions.size > 0 || activeQueryContexts.size > 0) {
+			debug(`${event}: keeping ACTIVE_STREAM_SIMPLE_KEY (${liveSessions.size} live sessions, ${activeQueryContexts.size} active queries)`);
+			return;
+		}
 		const g = globalThis as Record<symbol, any>;
 		if (g[ACTIVE_STREAM_SIMPLE_KEY] === streamClaudeAgentSdk) {
 			debug(`${event}: clearing ACTIVE_STREAM_SIMPLE_KEY`);
@@ -2356,11 +2390,10 @@ export default function (pi: ExtensionAPI) {
 	};
 	pi.on("session_start", (event, ctx) => {
 		if (ctx.ui && ctx.hasUI !== false) piUI = ctx.ui;
-		rememberSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
-		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
-			clearSession(`session_start:${event.reason}`);
-		}
-		if (event.reason === "fork" && event.previousSessionFile) inheritSessionState(event.previousSessionFile, ctx.sessionManager.getSessionId());
+		const sessionId = ctx.sessionManager.getSessionId();
+		liveSessions.add(sessionId);
+		rememberSessionCwd(sessionId, ctx.cwd);
+		if (event.reason === "fork" && event.previousSessionFile) inheritSessionState(event.previousSessionFile, sessionId);
 		// At session start, not the first bridge query: AskClaude users run other providers.
 		// Last, so a host API that throws here can't skip the session bookkeeping above.
 		if (config.askClaude?.enabled === true && !askClaudeWarningShown) {
@@ -2384,8 +2417,10 @@ export default function (pi: ExtensionAPI) {
 		rejectedToolCalls.delete(ctx.sessionManager.getSessionId());
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
-		forgetSessionCwd(ctx.sessionManager.getSessionId());
-		closeSessionQueries(ctx.sessionManager.getSessionId());
+		const sessionId = ctx.sessionManager.getSessionId();
+		liveSessions.delete(sessionId);
+		forgetSessionCwd(sessionId);
+		sponsorCloseSessionQueries(sessionId);
 		clearSession("session_shutdown");
 	});
 

@@ -1,0 +1,6 @@
+name = "multi_instance_and_cache_routing_formal"
+version = "0.1.0"
+defaultTargets = ["MultiInstanceAndCacheRouting"]
+
+[[lean_lib]]
+name = "MultiInstanceAndCacheRouting"
