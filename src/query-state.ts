@@ -74,6 +74,12 @@ export class QueryContext {
 	/** tool_use ids Claude Code called our MCP handler for. A result for a call pi
 	 *  got that is not in here is one Claude Code rejected itself. */
 	dispatchedToolCalls = new Set<string>();
+	/** tool_use ids actually delivered to pi on a completed toolUse turn. */
+	emittedToolCalls = new Set<string>();
+	/** Sibling tool_use ids from a non-streaming fallback that arrived after the pi
+	 *  turn stream already closed on the first tool call; answered with an immediate
+	 *  MCP error so Claude Code never blocks waiting for a host that never saw them. */
+	unemittedToolCalls = new Map<string, string>();
 	/** Streaming-input handle for the active query — how steers reach CC mid-turn. */
 	promptStream: PromptStream | null = null;
 	/** Steers written or awaiting a write, not yet incorporated into a turn. */
@@ -140,6 +146,15 @@ export class QueryContext {
 		for (const pending of this.pendingToolCalls.values()) pending.resolve({ content: [{ type: "text", text: reason }] });
 		this.pendingToolCalls.clear();
 		this.pendingResults.clear();
+	}
+
+	failUnemittedToolCall(toolCallId: string, reason: string): void {
+		this.unemittedToolCalls.set(toolCallId, reason);
+		const pending = this.pendingToolCalls.get(toolCallId);
+		if (pending) {
+			this.pendingToolCalls.delete(toolCallId);
+			pending.resolve({ toolCallId, isError: true, content: [{ type: "text", text: reason }] });
+		}
 	}
 
 	resetTurnState(model: Model<any>): void {

@@ -401,12 +401,15 @@ async function runIsolatedSummary(
 	traceCallId?: string,
 ): Promise<void> {
 	let sdkQuery: ReturnType<typeof query> | undefined;
+	const cliDebug = makeCliDebugOptions("compact-summary");
+	const childProcess = new QueryProcess(cliDebug.stderr);
 	let wasAborted = false;
 	const traceQueryId = traceId("summary");
 	const onAbort = () => {
 		wasAborted = true;
 		void sdkQuery?.interrupt().catch(() => {});
 		try { sdkQuery?.close(); } catch {}
+		childProcess.terminate();
 	};
 	const endAborted = () => {
 		debug("compact summary: aborted");
@@ -448,7 +451,8 @@ async function runIsolatedSummary(
 				...(effort ? { effort } : {}),
 				...(thinking ? { thinking } : {}),
 				...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
-				...makeCliDebugOptions("compact-summary"),
+				...cliDebug,
+				spawnClaudeCodeProcess: childProcess.spawn,
 			},
 		});
 
@@ -506,6 +510,8 @@ async function runIsolatedSummary(
 		options?.signal?.removeEventListener("abort", onAbort);
 		if (sdkQuery) traceEvent("query-end", { queryId: traceQueryId, aborted: wasAborted });
 		try { sdkQuery?.close(); } catch {}
+		childProcess.close();
+		await childProcess.exited;
 	}
 }
 
@@ -773,6 +779,8 @@ export const __test = {
 	CC_CHILD_ENV,
 	ccChildEnv,
 	buildMcpServers,
+	resolveMcpTools,
+	piToolNameFor,
 };
 
 // --- Provider helpers: tool name mapping ---
@@ -887,6 +895,8 @@ function contextForToolResults(results: McpResult[], piSessionId: string | null)
 	return undefined;
 }
 
+const MCP_NAME_UNSAFE = /[^a-zA-Z0-9_-]/g;
+
 function resolveMcpTools(context: Context): {
 	mcpTools: Tool[];
 	customToolNameToSdk: Map<string, string>;
@@ -898,8 +908,21 @@ function resolveMcpTools(context: Context): {
 	for (const tool of mcpTools) {
 		const sdkName = `${MCP_TOOL_PREFIX}${tool.name}`;
 		customToolNameToSdk.set(tool.name, sdkName);
-		customToolNameToSdk.set(tool.name.toLowerCase(), sdkName);
+		if (!customToolNameToSdk.has(tool.name.toLowerCase())) {
+			customToolNameToSdk.set(tool.name.toLowerCase(), sdkName);
+		}
 		customToolNameToPi.set(sdkName, tool.name);
+		// Claude Code normalizes characters outside [a-zA-Z0-9_-] (e.g. "lsp.hover",
+		// "git:status") to "_" in the Anthropic API tool name while translating
+		// tools/call back to the original MCP tool name. Register the sanitized SDK
+		// alias so piToolNameFor delivers the call to pi instead of dropping it.
+		const sanitized = tool.name.replace(MCP_NAME_UNSAFE, "_");
+		if (sanitized !== tool.name) {
+			const sanitizedSdkName = `${MCP_TOOL_PREFIX}${sanitized}`;
+			if (!customToolNameToPi.has(sanitizedSdkName)) {
+				customToolNameToPi.set(sanitizedSdkName, tool.name);
+			}
+		}
 	}
 
 	return { mcpTools, customToolNameToSdk, customToolNameToPi };
@@ -921,7 +944,16 @@ function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, 
 		name: tool.name,
 		description: tool.description,
 		inputSchema: tool.parameters,
-		handler: async (toolCallId: string) => {
+		handler: async (toolCallId: string): Promise<McpResult> => {
+			if (queryCtx.discarded) {
+				debug(`mcp handler: ${tool.name} [${toolCallId}] → query already discarded`);
+				return { toolCallId, isError: true, content: [{ type: "text", text: "Conversation replaced" }] };
+			}
+			const unemittedReason = queryCtx.unemittedToolCalls.get(toolCallId);
+			if (unemittedReason) {
+				debug(`mcp handler: ${tool.name} [${toolCallId}] → immediately failing unemitted fallback call`);
+				return { toolCallId, isError: true, content: [{ type: "text", text: unemittedReason }] };
+			}
 			queryCtx.dispatchedToolCalls.add(toolCallId);
 			if (queryCtx.pendingResults.has(toolCallId)) {
 				const result = queryCtx.pendingResults.get(toolCallId)!;
@@ -1046,6 +1078,7 @@ function endCurrentPiStream(c: QueryContext, event: AssistantMessageEvent): void
 
 /** The turn stopped on a tool call: end pi's stream so pi runs the tool. */
 function endToolUseTurn(c: QueryContext): void {
+	for (const id of c.turnToolCallIds) c.emittedToolCalls.add(id);
 	c.turnOutput!.stopReason = "toolUse";
 	recordAssistantEmission(c);
 	endCurrentPiStream(c, { type: "done", reason: "toolUse", message: c.turnOutput! });
@@ -1157,7 +1190,13 @@ function tapRecording(message: SDKMessage, names: Map<string, string>, c: QueryC
 		else if (block.type === "thinking") step.content.push({ type: "thinking", thinking: block.thinking, thinkingSignature: block.signature });
 		else if (block.type === "tool_use") {
 			const name = piToolNameFor(block.name, names);
-			if (name) step.content.push({ type: "toolCall", id: block.id, name, arguments: mapToolArgs(name, block.input as Record<string, unknown>) } as AssistantMessage["content"][number]);
+			if (name) {
+				step.content.push({ type: "toolCall", id: block.id, name, arguments: mapToolArgs(name, block.input as Record<string, unknown>) } as AssistantMessage["content"][number]);
+				if (step.emitted && !c.emittedToolCalls.has(block.id)) {
+					debug(`tapRecording: failing sibling fallback tool_use ${name} [${block.id}] arriving after stream closed`);
+					c.failUnemittedToolCall(block.id, "Tool call was not dispatched during non-streaming fallback recovery; retry this tool call in the next turn.");
+				}
+			}
 		}
 	}
 	step.uuid = message.uuid;
@@ -2179,7 +2218,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// exit could outlive a crash naming records that never land. Save once per
 		// snapshot, after the child exits, and only while it is still the current one.
 		const persistRecording = async () => {
-			sdkQuery.close();
+			try { sdkQuery.close(); } catch {}
 			childProcess.close();
 			await childProcess.exited;
 			const state = unsaved;
