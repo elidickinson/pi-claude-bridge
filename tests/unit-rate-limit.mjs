@@ -15,6 +15,9 @@ const fixtureModel = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 };
 
+// resetsAt is Unix seconds; formatted as the notices do.
+const at = (resetsAt) => new Date(resetsAt * 1000).toLocaleTimeString();
+
 function fixture(name) {
 	const path = new URL(`./fixtures/sdk-streams/${name}.jsonl`, import.meta.url);
 	return readFileSync(path, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
@@ -180,10 +183,98 @@ describe("consumeQuery forwarding rate_limit_event", () => {
 		}
 
 		assert.deepEqual(notices, [
-			"Claude rate limit warning: 88% used (five_hour)",
-			"Claude rate limit warning: 85% used (seven_day)",
-			"Claude rate limit warning: 80% used (seven_day)",
+			`Claude rate limit warning: 88% used (five_hour) — resets at ${at(1791580200)}`,
+			`Claude rate limit warning: 85% used (seven_day) — resets at ${at(weeklyReset)}`,
+			"Claude rate limit cleared (five_hour)",
+			"Claude rate limit cleared (seven_day)",
+			`Claude rate limit warning: 80% used (seven_day) — resets at ${at(weeklyReset + 7 * 86400)}`,
 		]);
+	});
+
+	describe("cleared notice (#330)", () => {
+		const event = (rate_limit_info) => ({ type: "rate_limit_event", rate_limit_info });
+		const fiveHourReset = 1791580200;
+		// Shapes Claude Code sends: status from the unified headers, resetsAt and rateLimitType
+		// from the representative claim, per-window readings in unifiedWindows.
+		const warning = (utilization, resetsAt = fiveHourReset, rateLimitType = "five_hour") =>
+			event({ status: "allowed_warning", resetsAt, rateLimitType, utilization, surpassedThreshold: 0.75, isUsingOverage: false });
+		const allowed = (resetsAt, rateLimitType = "five_hour", extra = {}) =>
+			event({ status: "allowed", resetsAt, rateLimitType, overageStatus: "allowed", isUsingOverage: false, ...extra });
+
+		async function noticesFor(...queries) {
+			const notices = [];
+			__test.setPiUI({ notify: (message, level) => notices.push([message, level]) });
+			try {
+				for (const messages of queries) await replay(messages, () => {});
+			} finally {
+				__test.setPiUI(null);
+			}
+			return notices;
+		}
+
+		it("puts the reset time on the warning, keeping the existing prefix", async () => {
+			const notices = await noticesFor([warning(0.92)]);
+
+			assert.deepEqual(notices, [[`Claude rate limit warning: 92% used (five_hour) — resets at ${at(fiveHourReset)}`, "warning"]]);
+			assert.ok(notices[0][0].startsWith("Claude rate limit warning: 92% used (five_hour)"));
+		});
+
+		it("notifies once when a warned limit comes back allowed in a new window, and forgets the warning", async () => {
+			const next = fiveHourReset + 5 * 3600;
+			const notices = await noticesFor([warning(0.8)], [allowed(next), allowed(next)], [allowed(next)], [warning(0.8, next)]);
+
+			assert.deepEqual(notices, [
+				[`Claude rate limit warning: 80% used (five_hour) — resets at ${at(fiveHourReset)}`, "warning"],
+				["Claude rate limit cleared (five_hour)", "info"],
+				// The state is gone: the same step warns again in the new window.
+				[`Claude rate limit warning: 80% used (five_hour) — resets at ${at(next)}`, "warning"],
+			]);
+		});
+
+		it("treats an allowed event without a reset time as cleared", async () => {
+			const notices = await noticesFor([warning(0.8), event({ status: "allowed", rateLimitType: "five_hour" })]);
+
+			assert.deepEqual(notices.map(([m]) => m).slice(1), ["Claude rate limit cleared (five_hour)"]);
+		});
+
+		// Claude Code drops a pace-based warning to "allowed" mid-window once usage no longer
+		// outpaces time; the window has not reset, so the warning stands and dedupe holds (#315).
+		it("keeps the warning when allowed arrives for the same window", async () => {
+			const notices = await noticesFor([warning(0.8)], [allowed(fiveHourReset)], [warning(0.81)]);
+
+			assert.deepEqual(notices, [[`Claude rate limit warning: 80% used (five_hour) — resets at ${at(fiveHourReset)}`, "warning"]]);
+		});
+
+		it("notifies nothing for a limit that never warned", async () => {
+			const notices = await noticesFor([allowed(fiveHourReset), allowed(fiveHourReset + 3600)], [warning(0.8, 1791925800, "seven_day"), allowed(fiveHourReset + 7200)]);
+
+			assert.deepEqual(notices.map(([m]) => m), [`Claude rate limit warning: 80% used (seven_day) — resets at ${at(1791925800)}`]);
+		});
+
+		it("notifies once when a rejected limit comes back allowed", async () => {
+			const rejected = event({ status: "rejected", resetsAt: fiveHourReset, rateLimitType: "five_hour", overageStatus: "rejected", isUsingOverage: false });
+			const notices = await noticesFor([rejected], [allowed(fiveHourReset + 5 * 3600), allowed(fiveHourReset + 5 * 3600)]);
+
+			assert.deepEqual(notices, [
+				[`Claude subscription rate limit reached (five_hour) — resets at ${at(fiveHourReset)}`, "warning"],
+				["Claude rate limit cleared (five_hour)", "info"],
+			]);
+		});
+
+		it("clears a warned window that rolled over while another window is representative", async () => {
+			const weeklyReset = 1791925800;
+			const windows = (weekly) => ({ unifiedWindows: { five_hour: { utilization: 0.1, resetsAt: fiveHourReset }, seven_day: { utilization: 0.02, resetsAt: weekly } } });
+			const notices = await noticesFor(
+				[warning(0.9, weeklyReset, "seven_day")],
+				[allowed(fiveHourReset, "five_hour", windows(weeklyReset))],
+				[allowed(fiveHourReset, "five_hour", windows(weeklyReset + 7 * 86400)), allowed(fiveHourReset, "five_hour", windows(weeklyReset + 7 * 86400))],
+			);
+
+			assert.deepEqual(notices.map(([m]) => m), [
+				`Claude rate limit warning: 90% used (seven_day) — resets at ${at(weeklyReset)}`,
+				"Claude rate limit cleared (seven_day)",
+			]);
+		});
 	});
 
 	it("keeps the parent session's UI across a headless subagent session_start", async () => {
