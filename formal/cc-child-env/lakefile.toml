@@ -1,0 +1,6 @@
+name = "cc_child_env_formal"
+version = "0.1.0"
+defaultTargets = ["CcChildEnv"]
+
+[[lean_lib]]
+name = "CcChildEnv"

@@ -45,11 +45,39 @@ const PARENT_SESSION_VARS = [
 	"CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
 ];
 
-/** pi's environment, minus parent-session markers when pi was started from inside
- *  Claude Code, plus the guards above. */
-export function ccChildEnv(): NodeJS.ProcessEnv {
-	const env: NodeJS.ProcessEnv = { ...process.env };
-	if (env.CLAUDECODE) for (const name of PARENT_SESSION_VARS) delete env[name];
+const ALWAYS_STRIPPED_CHILD_VARS = [
+	"CLAUDE_ENV_FILE",
+	"CLAUDE_CODE_EXECPATH",
+	"CLAUDE_CODE_SSE_PORT",
+	"CLAUDE_CODE_MESSAGING_SOCKET",
+	"CLAUDE_CODE_MESSAGING_TOKEN",
+	"CLAUDE_AGENT_SDK_DISABLE_MCP_MANIFESTS",
+];
+
+function deleteEnvCaseInsensitive(env: NodeJS.ProcessEnv, target: string): void {
+	const upper = target.toUpperCase();
+	for (const key of Object.keys(env)) {
+		if (key.toUpperCase() === upper) delete env[key];
+	}
+}
+
+function hasTruthyEnvCaseInsensitive(env: NodeJS.ProcessEnv, target: string): boolean {
+	const upper = target.toUpperCase();
+	for (const [key, value] of Object.entries(env)) {
+		if (key.toUpperCase() === upper && Boolean(value)) return true;
+	}
+	return false;
+}
+
+/** pi's environment, minus dangerous execution/IPC hooks and parent-session markers
+ *  when pi was started from inside Claude Code, plus the guards above. */
+export function ccChildEnv(parent: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...parent };
+	for (const name of ALWAYS_STRIPPED_CHILD_VARS) deleteEnvCaseInsensitive(env, name);
+	if (hasTruthyEnvCaseInsensitive(parent, "CLAUDECODE")) {
+		for (const name of PARENT_SESSION_VARS) deleteEnvCaseInsensitive(env, name);
+	}
+	for (const guard of Object.keys(CC_CHILD_ENV)) deleteEnvCaseInsensitive(env, guard);
 	return { ...env, ...CC_CHILD_ENV };
 }
 
