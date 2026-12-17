@@ -240,8 +240,17 @@ export function convertPiMessages(messages: PiMessage[], toolNames: ReadonlyMap<
 	// of the assistant message it belongs to.
 	let turnResults: { role: "user"; content: Array<ToolResultBlock | Record<string, unknown>> } | null = null;
 	let turnAssistantIdx: number | null = null;
+	// The last assistant message in this slice that can land as a content-free
+	// tail and make every request 400 (see the drop below). Empty turns are
+	// skipped: they are dropped as aborted, so they never land at the tail.
+	let lastAssistantIdx = -1;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (messages[i].role !== "assistant" || !(Array.isArray(messages[i].content) ? messages[i].content.length : 0)) continue;
+		lastAssistantIdx = i;
+		break;
+	}
 
-	for (const msg of messages) {
+	for (const [msgIndex, msg] of messages.entries()) {
 		if (msg.role === "user") {
 			if (typeof msg.content === "string") {
 				out.push({ role: "user", content: msg.content || "[empty]" });
@@ -276,7 +285,15 @@ export function convertPiMessages(messages: PiMessage[], toolNames: ReadonlyMap<
 			// A turn aborted before anything streamed has no content: drop it, keeping
 			// turnResults so a later result of the previous turn still joins its batch.
 			if (!content.length) continue;
-			if (!blocks.length) blocks.push({ type: "text", text: "[incompatible content omitted]" });
+			// Filtering can leave nothing at the tail holding thinking we cannot replay,
+			// which Anthropic rejects and Claude Code then retries forever. Drop that
+			// turn rather than placeholding. A tail with real content stays: a visible
+			// reply resumes normally, and a tool call must keep its slot.
+			if (!blocks.length) {
+				if (msgIndex === lastAssistantIdx && content.some((block) =>
+					block.type === "thinking" && !(msg.provider === "claude-bridge" && block.thinkingSignature))) continue;
+				blocks.push({ type: "text", text: "[incompatible content omitted]" });
+			}
 			turnResults = null;
 			turnAssistantIdx = out.length;
 			out.push({ role: "assistant", content: blocks } as SessionMessage);

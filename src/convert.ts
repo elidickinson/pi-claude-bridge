@@ -104,6 +104,31 @@ export function convertPiMessages(
 		sources.set(message, [index]);
 	};
 	const sanitizedIds = new Map();
+	// Anthropic's API requires the conversation to end on a user turn, and 400s
+	// otherwise ("the last turn in the conversation [must] be a user message").
+	// The LATEST assistant message in `messages` is the one this bites: if every
+	// block it carries is unreplayable — a thinking block from a provider other
+	// than claude-bridge, or one that is ours but never got a signature because
+	// the stream was cut mid-thought — the placeholder branch below leaves it
+	// content-free at the conversation's tail, and Claude Code retries that shape
+	// as an interrupted turn forever. Drop it instead, as an aborted turn is
+	// dropped. Only a result that converts to nothing is dropped: a trailing turn
+	// that still carries text or a tool call resumes normally, and removing it
+	// would delete content Claude Code had already shown.
+	//
+	// Precomputed once, before the loop: "latest assistant message" means the
+	// last index in the *given* array with role "assistant", not literally
+	// messages.length-1 — a user message or tool result may follow it in an
+	// arbitrary slice (settledPrefixes in diag/lib/write-path.mjs accounts
+	// for exactly this). A turn with no content is skipped: the branch below
+	// drops those as aborted, so it can never be the message that lands at the
+	// tail.
+	let lastAssistantIdx = -1;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (messages[i].role !== "assistant" || !(Array.isArray(messages[i].content) ? messages[i].content.length : 0)) continue;
+		lastAssistantIdx = i;
+		break;
+	}
 	// The user message collecting this assistant turn's tool results, if one has
 	// been emitted yet, and the index of the assistant message it belongs to. Both
 	// are cleared at every assistant message — see the toolResult branch.
@@ -163,8 +188,15 @@ export function convertPiMessages(
 			if (!content.length) continue;
 			// Blocks were present but every one was filtered — content really was
 			// dropped here, so keep the slot and say so. Empty content is rejected by
-			// the API, and dropping the message would break tool pairing.
-			if (!blocks.length) blocks.push({ type: "text", text: "[incompatible content omitted]" });
+			// the API, and dropping the message would break tool pairing. The
+			// exception is the conversation's tail holding a thinking block we cannot
+			// replay (see lastAssistantIdx above): there the slot itself is what 400s,
+			// and it holds nothing worth keeping.
+			if (!blocks.length) {
+				if (piIndex === lastAssistantIdx && content.some((block) =>
+					block.type === "thinking" && !(msg.provider === PROVIDER_ID && block.thinkingSignature))) continue;
+				blocks.push({ type: "text", text: "[incompatible content omitted]" });
+			}
 			turnResults = null;
 			turnAssistantIdx = anthropicMessages.length;
 			append({ role: "assistant", content: blocks } as SessionMessage, piIndex);
