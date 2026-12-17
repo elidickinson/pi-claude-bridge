@@ -1,0 +1,6 @@
+name = "recorded_tool_results_formal"
+version = "0.1.0"
+defaultTargets = ["RecordedToolResults"]
+
+[[lean_lib]]
+name = "RecordedToolResults"

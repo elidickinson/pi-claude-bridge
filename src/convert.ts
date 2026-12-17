@@ -10,7 +10,11 @@ export const PROVIDER_ID = "claude-bridge";
 export function sanitizeToolId(id: string, cache: Map<string, string>): string {
 	const existing = cache.get(id);
 	if (existing) return existing;
-	const clean = id.replace(/[^a-zA-Z0-9_-]/g, "_");
+	const base = id.replace(/[^a-zA-Z0-9_-]/g, "_") || "_";
+	const used = new Set(cache.values());
+	let clean = base;
+	let suffix = 2;
+	while (used.has(clean)) clean = `${base}_${suffix++}`;
 	cache.set(id, clean);
 	return clean;
 }
@@ -90,12 +94,13 @@ function nonEmptyToolResultContent(
 	return msg.isError ? "Command failed with no output" : `(${mapPiToolNameToSdk(msg.toolName, customToolNameToSdk)} completed with no output)`;
 }
 
-/** Convert pi message array to Anthropic API format. `recorded` replaces a tool
- * result, by pi tool call id, with the block Claude Code recorded for it. */
+/** Convert pi message array to Anthropic API format. `recorded` replaces an
+ * unchanged tool result (by pi message index, or legacy tool call id) with the
+ * block Claude Code recorded for that specific turn. */
 export function convertPiMessages(
 	messages: PiMessage[],
 	customToolNameToSdk: ReadonlyMap<string, string> = new Map(),
-	recorded: ReadonlyMap<string, ToolResultBlock> = new Map(),
+	recorded: ReadonlyMap<number | string, ToolResultBlock> = new Map(),
 ): { anthropicMessages: SessionMessage[]; sanitizedIds: Map<string, string>; origins: number[][] } {
 	const anthropicMessages: SessionMessage[] = [];
 	const sources = new Map<SessionMessage, number[]>();
@@ -229,8 +234,10 @@ export function convertPiMessages(
 			// bubbles attachments up to the nearest assistant or tool_result message
 			// and re-inserts them after it. The on-disk form differs, the order does not.
 			const id = sanitizeToolId(msg.toolCallId, sanitizedIds);
-			const block = recorded.get(msg.toolCallId)
-				?? { type: "tool_result", tool_use_id: id, content: nonEmptyToolResultContent(msg, customToolNameToSdk), ...(msg.isError ? { is_error: true } : {}) };
+			const matched = recorded.get(piIndex) ?? recorded.get(msg.toolCallId);
+			const block = matched
+				? (matched.tool_use_id === id ? matched : { ...matched, tool_use_id: id })
+				: { type: "tool_result", tool_use_id: id, content: nonEmptyToolResultContent(msg, customToolNameToSdk), ...(msg.isError ? { is_error: true } : {}) };
 			if (turnResults) {
 				turnResults.content.push(block);
 				sources.get(turnResults as unknown as SessionMessage)!.push(piIndex);
