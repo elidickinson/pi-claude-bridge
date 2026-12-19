@@ -95,11 +95,12 @@ describe("digest session decisions", () => {
 		const synced = __test.syncSharedSession(messages, cwd, new Map(), "sonnet", "pi", undefined, "", "follow up");
 		assert.equal(synced.inlinePromptUuid, undefined);
 	});
-	it("model changes rotate even for equal history", () => {
+	it("model changes reuse the session for equal history", () => {
 		const priors = [user("hi"), say("hello")];
 		const { session } = seed(priors);
 		const synced = sync([...priors, user("next")], "opus");
-		assert.notEqual(synced.sessionId, session.sessionId);
+		assert.equal(synced.sessionId, session.sessionId);
+		assert.equal(synced.created, false);
 		assert.equal(__test.getSharedSession("pi").model, "sonnet", "the prior state stays until live progress");
 	});
 	it("a changed system prompt imports pi's history; an unchanged one resumes", () => {
@@ -133,11 +134,11 @@ describe("digest session decisions", () => {
 		assert.notEqual(__test.getSharedSession("pi").cwd, join(cwd, "other"), "the import is query-local until progress");
 		assert.ok(existsSync(session.jsonlPath));
 	});
-	for (const [name, model, reply] of [["a prefix-write", "sonnet", say("edited")], ["a full import", "opus", say("b")]]) {
+	for (const [name, reply, seedExtra, promptDigest] of [["a prefix-write", say("edited"), {}, ""], ["a full import", say("b"), { promptDigest: "old" }, "new"]]) {
 		it(`${name} sends the block Claude Code recorded for unchanged tool results, and pi's form for changed ones`, () => {
 			const failed = { ...result("t3"), isError: true };
 			const priors = [user("a"), say("b"), user("c"), calls("t1", "t2", "t3"), result("t1"), result("t2"), failed, say("done")];
-			const { session } = seed(priors);
+			const { session } = seed(priors, seedExtra);
 			// CC's forms, in CC's key order: output it saved to a file, and an error.
 			const notice = [{ type: "text", text: "Output has been saved to tool-results/t.txt" }];
 			const cc = {
@@ -151,7 +152,7 @@ describe("digest session decisions", () => {
 			}
 			writeFileSync(session.jsonlPath, records.map((record) => JSON.stringify(record) + "\n").join(""));
 			const redacted = { ...result("t2"), content: [{ type: "text", text: "redacted" }] };
-			const synced = sync([priors[0], reply, ...priors.slice(2, 5), redacted, ...priors.slice(6), user("next")], model);
+			const synced = __test.syncSharedSession([priors[0], reply, ...priors.slice(2, 5), redacted, ...priors.slice(6), user("next")], cwd, new Map(), "sonnet", "pi", undefined, promptDigest);
 			const written = readFileSync(getSessionPath(synced.sessionId, cwd, process.env.CLAUDE_CONFIG_DIR), "utf8").trim().split("\n").map((line) => JSON.parse(line));
 			const results = Object.fromEntries(written.flatMap((r) => Array.isArray(r.message?.content) ? r.message.content : []).filter((b) => b.type === "tool_result").map((b) => [b.tool_use_id, b]));
 			assert.equal(JSON.stringify(results.t1), JSON.stringify(cc.t1));

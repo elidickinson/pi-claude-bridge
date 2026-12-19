@@ -154,19 +154,17 @@ it("a malformed committed line fails, whether interior or final", () => {
 	}
 });
 
-it("c0 rewrites carry @file expansions of later unchanged prompts, for an early edit and a model change", () => {
+it("c0 rewrites carry @file expansions of later unchanged prompts for an early edit", () => {
 	const prompt = "review @fixture";
 	const history = [user("SECRET first"), say("answer"), user(prompt), say("later")];
 	const file = { type: "file", filename: "fixture", content: { type: "text", file: { filePath: "fixture", content: "fixture-bytes" } } };
-	for (const [messages, modelId] of [[[user("REDACTED first"), ...history.slice(1)], "sonnet"], [history, "opus"]]) {
-		const { session } = seed(history, [{ userOrdinal: 1, parentText: prompt, attachment: file }]);
-		const before = readFileSync(session.jsonlPath);
-		const synced = __test.syncSharedSession([...messages, user("next")], root, new Map(), modelId, "pi", undefined, "");
-		assert.equal(synced.forkAt, undefined);
-		const rewritten = openSession({ sessionId: synced.targetSessionId, projectPath: root });
-		assert.deepEqual(rewritten.attachments.map((r) => r.attachment.filename), ["fixture"]);
-		assert.deepEqual(readFileSync(session.jsonlPath), before);
-	}
+	const { session } = seed(history, [{ userOrdinal: 1, parentText: prompt, attachment: file }]);
+	const before = readFileSync(session.jsonlPath);
+	const synced = __test.syncSharedSession([user("REDACTED first"), ...history.slice(1), user("next")], root, new Map(), "sonnet", "pi", undefined, "");
+	assert.equal(synced.forkAt, undefined);
+	const rewritten = openSession({ sessionId: synced.targetSessionId, projectPath: root });
+	assert.deepEqual(rewritten.attachments.map((r) => r.attachment.filename), ["fixture"]);
+	assert.deepEqual(readFileSync(session.jsonlPath), before);
 });
 
 it("a symlinked cwd resolves the same transcript for reuse and fork, not a missing file", () => {

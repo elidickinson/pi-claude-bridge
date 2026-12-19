@@ -401,7 +401,7 @@ it("a restart reloads the persisted pointer dirty and forks at its last valid cu
 	assert.equal(__test.getSharedSession("pi").dirtyTail, false);
 });
 
-it("a restart on another model imports pi's history instead of reusing the pointer", async () => {
+it("a restart on another model forks from the saved session instead of importing", async () => {
 	const other = provider.models.find((m) => m.id !== model.id);
 	const ask = user("warm");
 	scripts.push({});
@@ -411,10 +411,10 @@ it("a restart on another model imports pi's history instead of reusing the point
 	__test.forgetSessionMemory();
 	scripts.push({});
 	await call([ask, answer, user("next")], undefined, "pi", other).result();
-	assert.equal(calls[1].options.forkSession, undefined);
-	assert.equal(calls[1].options.sessionId, undefined);
-	assert.notEqual(calls[1].options.resume, saved.ccSessionId);
-	assert.equal(persisted().ccSessionId, calls[1].options.resume);
+	assert.equal(calls[1].options.forkSession, true);
+	assert.equal(calls[1].options.resume, saved.ccSessionId);
+	assert.equal(calls[1].options.resumeSessionAt, saved.uuids.at(-1));
+	assert.equal(persisted().ccSessionId, calls[1].options.sessionId);
 });
 
 it("a restart whose transcript is gone drops the persisted pointer and imports", async () => {
