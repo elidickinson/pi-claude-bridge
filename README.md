@@ -111,7 +111,7 @@ The bridge compares conversation content before each fresh query:
 
 - Unchanged history resumes the Claude Code session.
 - Tree navigation and history edits retain Claude Code's records up to the last safe matching point, then continue in a new session. `/fork` and clone start from the parent session's Claude Code records the same way.
-- Model changes and changed instructions import pi's history into a fresh Claude Code session.
+- Changed instructions import pi's history into a fresh Claude Code session; a model change alone keeps the session when the rest of the history is unchanged.
 
 Session pointers, content digests and record IDs are saved under `claude-bridge/sessions/` in pi's agent directory (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`). They let the bridge recover its matching prefix after a restart. Running the same pi session simultaneously in multiple bridge processes is unsupported.
 

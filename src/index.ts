@@ -641,7 +641,7 @@ function syncSharedSession(
 		const priorTail = priors[recordedTail];
 		stdinAfterHiddenReply = priorTail?.role === "assistant" && !visibleReply(priorTail.content);
 	}
-	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
+	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : promptChanged ? 3
 		: cwdChanged ? 5
 		: compared.equal && !state.dirtyTail && !stdinAfterHiddenReply ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
 	// An inline prompt needs a fresh file: reuse may include a later CC reply,
@@ -649,7 +649,7 @@ function syncSharedSession(
 	const writeInlinePrefix = mayInline && (row === 4 || row === 6);
 	if (writeInlinePrefix) row = compared.cutCount ? 7 : 5;
 	const reason = writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
-		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
+		: promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
 		: row === 4 ? "equal-digests" : compared.equal ? (state.dirtyTail ? "dirty-tail" : "stdin-after-hidden-reply") : "history-difference";
 	const decision = (path: string, after: string) => {
 		traceStrict("decision", {
