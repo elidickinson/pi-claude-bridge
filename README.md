@@ -65,6 +65,7 @@ Create `~/.pi/agent/claude-bridge.json`
 ### Provider options
 
 - `strictMcpConfig` - block MCP servers from `~/.claude.json` / `.mcp.json` (default `true`). Cloud MCP (Gmail/Drive via claude.ai OAuth) is always blocked.
+- `safeMode` - set to `true` to pass Claude Code's `--safe-mode` on bridge turns (default `false`). It drops `~/.claude` plugins, hooks, skills, `CLAUDE.md` and custom output styles; `settingSources: ["user"]` still loads user settings for auth such as `env` and `apiKeyHelper`.
 - `autoMemoryEnabled` - enable Claude Code's auto-memory system (default `false`).
 - `userSettings` - set to `false` to stop Claude Code reading `~/.claude/settings.json` on bridge turns (default `true`). Its hooks, plugins, `env` and `apiKeyHelper` then don't run, so use it with a subscription login, not Bedrock/Vertex. The login itself is unaffected. Project `.claude/settings*.json` is never loaded either way. Turns off everything `disableAllHooks` does, plus plugins and `env`.
 - `disableAllHooks` - stop Claude Code from running your `~/.claude/settings.json` and plugin hooks inside bridge turns (default `false`). Use it when a pi extension already runs those hooks, so they don't fire twice. Managed hooks still run.
@@ -121,7 +122,7 @@ What you may notice when using the bridge: how Claude Code's own hooks interact 
 
 ### Hooks written for Claude Code
 
-`~/.claude/settings.json` hooks fire inside bridge turns, so a hook injecting Claude-specific guidance duplicates what pi's extensions already provide. Set `provider.userSettings` to `false` to skip that file altogether. A project's `.claude/settings.json` and `.claude/settings.local.json` are not loaded, so a repo's hooks, `apiKeyHelper` and `env` never run.
+`~/.claude/settings.json` hooks fire inside bridge turns, so a hook injecting Claude-specific guidance duplicates what pi's extensions already provide. Set `provider.userSettings` to `false` to skip that file altogether, or set `provider.safeMode` to `true` to drop `~/.claude` plugins, hooks, skills, `CLAUDE.md` and custom output styles while still loading user settings for auth such as `env` and `apiKeyHelper`. A project's `.claude/settings.json` and `.claude/settings.local.json` are not loaded, so a repo's hooks, `apiKeyHelper` and `env` never run.
 
 pi sets `PI_CODING_AGENT=true` for child processes, including the Claude Code child. A hook can skip itself on that: `[ -n "$PI_CODING_AGENT" ] && exit 0`
 

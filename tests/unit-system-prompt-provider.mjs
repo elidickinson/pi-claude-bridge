@@ -100,6 +100,15 @@ for (const userSettings of [false, true]) it(`userSettings ${userSettings} reach
 	assert.deepEqual(launches.at(-1).settingSources, userSettings ? ["user"] : []);
 });
 
+for (const safeMode of [false, true]) it(`safeMode ${safeMode} reaches the provider extraArgs`, { timeout: 120_000 }, async () => {
+	writeConfig({ safeMode });
+	activate();
+	__test.resetSharedSession();
+	await startTurn(`safe-mode-${safeMode}`, [head({ cwd }), user("hello")]);
+	assert.equal("safe-mode" in launches.at(-1).extraArgs, safeMode);
+	if (safeMode) assert.equal(launches.at(-1).extraArgs["safe-mode"], null);
+});
+
 it("systemPromptPreset false sends pi's whole prompt as a plain string", { timeout: 120_000 }, async () => {
 	writeConfig({ systemPromptPreset: false });
 	activate();

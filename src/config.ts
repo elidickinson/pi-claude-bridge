@@ -15,6 +15,9 @@ export interface Config {
 	/** Low-level Claude Agent SDK plumbing. Most users won't need these. */
 	provider?: {
 		strictMcpConfig?: boolean;
+		// Pass Claude Code's --safe-mode on provider turns: drops ~/.claude plugins, hooks,
+		// skills, CLAUDE.md and custom output styles. User settings still load for auth.
+		safeMode?: boolean;
 		autoMemoryEnabled?: boolean;
 		// Set to false to keep Claude Code from reading ~/.claude/settings.json on provider
 		// turns: no hooks, plugins, env or apiKeyHelper from it. Default true. Subscription
