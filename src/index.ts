@@ -2048,6 +2048,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		const thinking = thinkingForReasoning(model, options?.reasoning);
 
 		const extraArgs: Record<string, string | null> = { "replay-user-messages": null };
+		if (providerSettings.safeMode === true) extraArgs["safe-mode"] = null;
 		// An inline resume starts during CC's startup, and can reach the API before CC
 		// reads the SDK's initialize, which registers pi's tools (#306). This flag makes
 		// CC read initialize first. The SDK only adds it itself when neither a custom
