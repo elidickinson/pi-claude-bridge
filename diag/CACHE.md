@@ -47,11 +47,11 @@ Evidence: in table order, `noop-rebuild`, `thinking-rebuild`, `restart-resume`, 
 
 ## What a full import loses
 
-A full import, and a prefix-write past its cut, loses the context records and earlier thinking below. CC adds fresh context after the new prompt itself, so recreating its records past a cut would gain little. Saved tool results are copied when pi holds them unchanged.
+A full import, and a prefix-write past its cut, loses the context records and earlier thinking below. Saved tool results are copied when pi holds them unchanged. Context attachments are now carried too when the model, system prompt and cwd are unchanged and the imported messages match the old transcript (row 5 with equal history, and the unchanged suffix of a row 7 prefix-write); the measurement below predates that carry.
 
 ### Context records
 
-Measured. Claude Code stores context as attachment records in its session file and sends each one's stored `rendered` text with its `renderedRole`. An import carries only `file` attachments (`src/attachments.ts`), so the rest vanish from the imported part. On Haiku 5.5, Opus 5.5 and Fable 5.1 the layout is the same:
+Measured. Claude Code stores context as attachment records in its session file and sends each one's stored `rendered` text with its `renderedRole`. `src/attachments.ts` carries `file` attachments always, and these context kinds (`environment`, `model`, `session_context`, `date`, `credential_org`, `total_tokens_reminder`) together with their top-level `rendered`/`renderedRole` fields when the model, system prompt and cwd are unchanged and the messages still match the old transcript (`probe-rebuild-carry.mjs` arms `carry`/`carry-bridge`: shortfall 0 on Haiku 5.5 and Opus 5.5, CC 2.1.321). Without that carry the rest vanish from the imported part. On Haiku 5.5, Opus 5.5 and Fable 5.1 the layout is the same:
 
 - `session_context` (account context, including the user's email) as a reminder block in the first user message;
 - environment, model and date together in one system message right after it;

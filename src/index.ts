@@ -21,7 +21,7 @@ import { deleteSessionState, loadSessionState, saveSessionState } from "./sessio
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
 import { claudeCodeSettings, globalConfigPath, loadConfig, settingSources, type Config } from "./config.js";
-import { collectCarriedAttachments } from "./attachments.js";
+import { collectCarriedAttachments, normalizeAnchors } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
 import { forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, summarySessionFor } from "./session-cwd.js";
@@ -683,6 +683,13 @@ function syncSharedSession(
 	let recorded: Recording;
 	let prefix: ReturnType<typeof readTranscript> = [];
 	let parentUuid: string | undefined;
+	// CC's context records (environment, model, session_context, date, ...) hold
+	// the old prompt's rendered text, so they are carried only when the model,
+	// system prompt and cwd are unchanged and the messages still match the old
+	// transcript: row 5 with equal history (hidden cut, dirty tail) and the
+	// unchanged suffix of a row 7 prefix-write. A cwd change is excluded because
+	// the environment record embeds the old cwd.
+	const contextCarry = Boolean(state && state.model === modelId && !promptChanged && !cwdChanged);
 	if (cut) {
 		recorded = prefixRecording(state!, compared.cutCount);
 		if (row === 6) {
@@ -691,15 +698,20 @@ function syncSharedSession(
 		}
 		const rest = priors.slice(compared.cutCount);
 		const replaced = transcript!.slice(cut.index + 1);
-		const suffix = importHistory(session, rest, customToolNameToSdk, collectCarriedAttachments(replaced), recordedToolResults(replaced, state!.digests, rest));
+		const carried = collectCarriedAttachments(replaced, { context: contextCarry });
+		const suffixAnchors = contextCarry ? normalizeAnchors(replaced, state!.uuids.slice(compared.cutCount, compared.commonPrefix)) : undefined;
+		const suffix = importHistory(session, rest, customToolNameToSdk, carried, recordedToolResults(replaced, state!.digests, rest), suffixAnchors);
 		recorded = { digests: [...recorded.digests, ...suffix.digests], uuids: [...recorded.uuids, ...suffix.uuids], cuttable: [...recorded.cuttable, ...suffix.cuttable] };
 		prefix = transcript!.slice(0, cut.index + 1);
 		parentUuid = cut.uuid;
 	} else {
-		// Nothing is kept, but the old transcript's @file expansions and tool results
-		// still belong to messages pi kept unchanged.
+		// Nothing is kept, but the old transcript's @file expansions, context
+		// records and tool results still belong to messages pi kept unchanged.
 		transcript ??= state ? readTranscript(state) : [];
-		recorded = importHistory(session, priors, customToolNameToSdk, collectCarriedAttachments(transcript), recordedToolResults(transcript, state?.digests ?? [], priors));
+		const carryContext = contextCarry && compared.equal;
+		const carried = collectCarriedAttachments(transcript, { context: carryContext });
+		const anchors = carryContext ? normalizeAnchors(transcript, state?.uuids ?? []) : undefined;
+		recorded = importHistory(session, priors, customToolNameToSdk, carried, recordedToolResults(transcript, state?.digests ?? [], priors), anchors);
 	}
 	// History repair can move results ahead of a steer or drop an unmatched
 	// result. Decide from the records CC will read, not the last pi message.

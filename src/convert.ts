@@ -7,6 +7,17 @@ import { MCP_TOOL_PREFIX } from "./skills.js";
 
 export const PROVIDER_ID = "claude-bridge";
 
+/** Text Claude Code treats as empty: its own placeholders (2.1.321: qf, oRt). */
+const PLACEHOLDER_TEXT = new Set(["", "(no content)", "[Empty text removed]"]);
+
+/** Claude Code drops an assistant record with no block its AQs counts visible
+ * when it loads a transcript, so the bridge never cuts or resumes at one: a
+ * block is visible unless it is thinking or placeholder text. Takes pi's
+ * blocks or Claude Code's. */
+export function visibleReply(blocks: readonly { type: string; text?: string }[]): boolean {
+	return blocks.some((b) => b.type !== "thinking" && b.type !== "redacted_thinking" && (b.type !== "text" || !PLACEHOLDER_TEXT.has((b.text ?? "").trim())));
+}
+
 export function sanitizeToolId(id: string, cache: Map<string, string>): string {
 	const existing = cache.get(id);
 	if (existing) return existing;

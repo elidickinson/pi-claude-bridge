@@ -2,9 +2,11 @@
 // an intentional import omission, never an unacknowledged live message.
 import type { Message as PiMessage } from "@earendil-works/pi-ai";
 import { repairWithOrigin, type Session, type ContentBlock, type ToolResultBlock, type UserContentBlock } from "cc-session-io";
-import { convertPiMessages } from "./convert.js";
+import { convertPiMessages, visibleReply } from "./convert.js";
 import { digestMessage, digestMessages } from "./message-digests.js";
-import { placeCarriedAttachments, type CarriedAttachment } from "./attachments.js";
+import { placeCarriedAttachments, type CarriedAttachment, type PlacedAttachment } from "./attachments.js";
+
+export { visibleReply } from "./convert.js";
 
 export interface Recording {
 	digests: string[];
@@ -60,15 +62,6 @@ export function compareHistory(priors: readonly PiMessage[], recorded: Recording
 }
 
 /** Text Claude Code treats as empty: its own placeholders (2.1.321: qf, oRt). */
-const PLACEHOLDER_TEXT = new Set(["", "(no content)", "[Empty text removed]"]);
-
-/** Claude Code drops an assistant record with no block its AQs counts visible
- * when it loads a transcript, so the bridge never cuts or resumes at one: a
- * block is visible unless it is thinking or placeholder text. Takes pi's
- * blocks or Claude Code's. */
-export function visibleReply(blocks: readonly { type: string; text?: string }[]): boolean {
-	return blocks.some((b) => b.type !== "thinking" && b.type !== "redacted_thinking" && (b.type !== "text" || !PLACEHOLDER_TEXT.has((b.text ?? "").trim())));
-}
 
 function updatePendingTools(pending: Set<string>, message: PiMessage): void {
 	if (message.role === "assistant" && message.content.length) {
@@ -77,17 +70,37 @@ function updatePendingTools(pending: Set<string>, message: PiMessage): void {
 	} else if (message.role === "toolResult") pending.delete(message.toolCallId);
 }
 
+/** `addAttachment` drops CC's `rendered`/`renderedRole` record fields, which are
+ * the text CC actually sends; copy them onto the record it just appended. */
+function addCarriedAttachment(session: Session, attachment: PlacedAttachment): string {
+	const uuid = session.addAttachment(attachment.attachment);
+	if (!attachment.fields) return uuid;
+	const records = session.records;
+	let record: Record<string, unknown> | undefined;
+	for (let i = records.length - 1; i >= 0; i--) {
+		if (records[i].uuid === uuid) {
+			record = records[i] as Record<string, unknown>;
+			break;
+		}
+	}
+	if (!record || record.type !== "attachment") throw new Error(`addAttachment did not expose record ${uuid}`);
+	Object.assign(record, attachment.fields);
+	return uuid;
+}
+
 /** Emit the repaired messages ourselves: importMessages hides the write mapping
- * and can emit two records for a mixed user message. Track the actual writes. */
-export function importHistory(session: Session, messages: PiMessage[], names?: Map<string, string>, carried: readonly CarriedAttachment[] = [], results?: ReadonlyMap<string, ToolResultBlock>): Recording {
+ * and can emit two records for a mixed user message. Track the actual writes.
+ *
+ * `anchors` maps each pi message index to the old CC message uuid whose context
+ * attachments belong after it (see normalizeAnchors); null or absent drops them. */
+export function importHistory(session: Session, messages: PiMessage[], names?: Map<string, string>, carried: readonly CarriedAttachment[] = [], results?: ReadonlyMap<string, ToolResultBlock>, anchors?: readonly (string | null)[]): Recording {
 	const converted = convertPiMessages(messages, names, results);
 	const repaired = repairWithOrigin(converted.anthropicMessages);
-	const placed = placeCarriedAttachments(carried, repaired.messages);
-	const writes: { uuid: string; sources: number[]; pending: number; invisible: boolean }[] = [];
+	// The repaired message index holding each pi message (repair can drop or hoist).
 	const direct = new Set<number>();
-	const pending = new Set<string>();
+	const piToMessage = new Map<number, number>();
+	const messageSources: number[][] = [];
 	let previousSources: number[] = [];
-	const emit = (uuid: string, sources: number[], invisible = false) => writes.push({ uuid, sources, pending: pending.size, invisible });
 	for (const [i, message] of repaired.messages.entries()) {
 		const origin = repaired.origin[i];
 		const sources = origin === null ? previousSources : converted.origins[origin].filter((index) => {
@@ -95,6 +108,21 @@ export function importHistory(session: Session, messages: PiMessage[], names?: M
 			return pi.role !== "toolResult" || (Array.isArray(message.content) && message.content.some((b) => b.type === "tool_result" && b.tool_use_id === converted.sanitizedIds.get(pi.toolCallId)));
 		});
 		if (origin !== null) sources.forEach((index) => direct.add(index));
+		for (const piIndex of sources) if (!piToMessage.has(piIndex)) piToMessage.set(piIndex, i);
+		messageSources.push(sources);
+		previousSources = sources;
+	}
+	const placed = placeCarriedAttachments(carried, repaired.messages, {
+		anchors: anchors
+			? Array.from({ length: messages.length }, (_, piIndex) => direct.has(piIndex) ? anchors![piIndex] ?? null : null)
+			: undefined,
+		piToMessage,
+	});
+	const writes: { uuid: string; sources: number[]; pending: number; invisible: boolean }[] = [];
+	const pending = new Set<string>();
+	const emit = (uuid: string, sources: number[], invisible = false) => writes.push({ uuid, sources, pending: pending.size, invisible });
+	for (const [i, message] of repaired.messages.entries()) {
+		const sources = messageSources[i];
 		if (message.role === "assistant") {
 			const blocks: ContentBlock[] = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
 			for (const block of blocks) if (block.type === "tool_use") pending.add(block.id);
@@ -111,8 +139,7 @@ export function importHistory(session: Session, messages: PiMessage[], names?: M
 			}
 			if (rest.length) emit(session.addUserMessage(rest), sources);
 		}
-		for (const attachment of placed.filter((a) => a.afterIndex === i)) emit(session.addAttachment(attachment.attachment), sources);
-		previousSources = sources;
+		for (const attachment of placed.filter((a) => a.afterIndex === i)) emit(addCarriedAttachment(session, attachment), sources);
 	}
 	const recorded: Recording = { digests: digestMessages(messages), uuids: [], cuttable: [] };
 	let boundary = -1;

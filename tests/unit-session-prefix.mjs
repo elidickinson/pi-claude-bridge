@@ -207,6 +207,82 @@ it("c0 rewrites carry @file expansions of later unchanged prompts, for an early 
 	}
 });
 
+it("carries CC's context attachments across a row5 rebuild with equal history, dropping them when the model, prompt or cwd changes", () => {
+	const history = [user("hello"), say("hi")];
+	const otherCwd = mkdtempSync(join(tmpdir(), "prefix-session-cwd-"));
+	try {
+	const cases = [
+		["same", (messages) => __test.syncSharedSession(messages, root, new Map(), "sonnet", "pi", undefined, ""), ["environment", "model", "session_context"]],
+		["model", (messages) => __test.syncSharedSession(messages, root, new Map(), "opus", "pi", undefined, ""), []],
+		["prompt", (messages) => __test.syncSharedSession(messages, root, new Map(), "sonnet", "pi", undefined, "new-digest"), []],
+		["cwd", (messages) => __test.syncSharedSession(messages, otherCwd, new Map(), "sonnet", "pi", undefined, ""), []],
+	];
+	for (const [label, run, expected] of cases) {
+		__test.resetSharedSession();
+		const source = createSession({ projectPath: root, model: "sonnet" });
+		const userUuid = source.addUserMessage("hello");
+		const envUuid = source.addAttachment({ type: "environment", snapshot: { workingDirectory: root } }, { parentUuid: userUuid });
+		const modelUuid = source.addAttachment({ type: "model" }, { parentUuid: envUuid });
+		const sessionUuid = source.addAttachment({ type: "session_context" }, { parentUuid: modelUuid });
+		source.addAttachment({ type: "prompt_snapshot", systemPrompt: [] });
+		source.addAssistantMessage([{ type: "text", text: "hi" }]);
+		source.save();
+		const records = source.records.map((r) => r.uuid === envUuid ? { ...r, rendered: [{ content: "env-rendered" }], renderedRole: "system" }
+			: r.uuid === modelUuid ? { ...r, rendered: [{ content: "model-rendered" }], renderedRole: "system" }
+			: r.uuid === sessionUuid ? { ...r, rendered: [{ content: "context-rendered" }], renderedRole: "user" } : r);
+		writeFileSync(source.jsonlPath, records.map((r) => JSON.stringify(r) + "\n").join(""));
+		const assistantUuid = source.records.find((r) => r.type === "assistant").uuid;
+		const state = { ccSessionId: source.sessionId, cwd: root, model: "sonnet", promptDigest: "", dirtyTail: false, digests: digestMessages(history), uuids: [sessionUuid, assistantUuid], cuttable: [true, true] };
+		__test.setSharedSession("pi", state);
+		// Drop the tail record from the file so reuse is refused and the cut is hidden (row 5).
+		const kept = readFileSync(source.jsonlPath, "utf8").trim().split("\n").filter((line) => JSON.parse(line).uuid !== assistantUuid);
+		writeFileSync(source.jsonlPath, kept.join("\n") + "\n");
+		const synced = run([...history, user("next")]);
+		assert.equal(synced.forkAt, undefined);
+		const written = openSession({ sessionId: synced.targetSessionId, projectPath: label === "cwd" ? otherCwd : root });
+		assert.deepEqual(written.attachments.map((r) => r.attachment.type), expected, label);
+		if (expected.length) {
+			assert.deepEqual(written.attachments[0].rendered, [{ content: "env-rendered" }]);
+			assert.equal(written.attachments[0].renderedRole, "system");
+			assert.equal(written.attachments[2].renderedRole, "user");
+			// Environment/model/session_context chain after the first imported user message.
+			assert.equal(written.attachments[0].parentUuid, written.messages[0].uuid);
+			assert.equal(written.attachments[1].parentUuid, written.attachments[0].uuid);
+		}
+	}
+	} finally {
+		rmSync(otherCwd, { recursive: true, force: true });
+	}
+});
+
+it("row7 carries context attachments in the unchanged suffix and drops those past the common prefix", () => {
+	const history = [user("warm"), say("warm answer"), user("parallel"), assistant([tool("X")]), result("X"), say("SECRET")];
+	const source = createSession({ projectPath: root, model: "sonnet" });
+	const uuids = [
+		source.addUserMessage("warm"),
+		source.addAssistantMessage([{ type: "text", text: "warm answer" }]),
+		source.addUserMessage("parallel"),
+		source.addAssistantMessage([{ type: "tool_use", id: "X", name: "Read", input: {} }]),
+		source.addToolResults([{ toolUseId: "X", content: "value-X" }]),
+		source.addAssistantMessage([{ type: "text", text: "SECRET" }]),
+	];
+	// Context on the unchanged suffix message (slot 3) is carried; context on the
+	// changed tail (slot 5) is past the common prefix and dropped.
+	const keptEnv = source.addAttachment({ type: "environment" }, { parentUuid: uuids[3] });
+	source.addAttachment({ type: "date" }, { parentUuid: uuids[5] });
+	const records = source.records.map((r) => r.uuid === keptEnv ? { ...r, rendered: [{ content: "env" }], renderedRole: "system" } : r);
+	source.save();
+	writeFileSync(source.jsonlPath, records.map((r) => JSON.stringify(r) + "\n").join(""));
+	const state = { ccSessionId: source.sessionId, cwd: root, model: "sonnet", promptDigest: "", dirtyTail: false, digests: digestMessages(history), uuids, cuttable: [true, true, true, false, false, true] };
+	__test.setSharedSession("pi", state);
+	const synced = sync([...history.slice(0, 5), say("REDACTED TAIL")]);
+	assert.equal(synced.forkAt, undefined);
+	const written = openSession({ sessionId: synced.targetSessionId, projectPath: root });
+	assert.deepEqual(written.attachments.map((r) => r.attachment.type), ["environment"]);
+	assert.deepEqual(written.attachments[0].rendered, [{ content: "env" }]);
+	assert.equal(written.attachments[0].parentUuid, written.messages[3].uuid);
+});
+
 it("a symlinked cwd resolves the same transcript for reuse and fork, not a missing file", () => {
 	const real = join(root, "real"), link = join(root, "link");
 	mkdirSync(real);
