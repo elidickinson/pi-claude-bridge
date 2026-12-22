@@ -45,7 +45,7 @@ All current models run with 1M context. Opus 4.6 and Sonnet 4.6 need extra setti
 
 pi's tools are bridged to Claude Code, but you continue to use pi as usual:
 
-- Bash commands get Claude Code's 120-second default timeout since Claude expects it but pi's bash has no default limit.
+- Bash commands get Claude Code's 120-second default timeout since Claude expects it but pi's bash has no default limit. Claude is told about it and can set a longer timeout.
 - Skills are forwarded to Claude Code's system prompt.
 - Steering mid-turn works and reaches Claude at the next tool boundary.
 

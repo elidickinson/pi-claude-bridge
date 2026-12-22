@@ -905,6 +905,19 @@ function resolveMcpTools(context: Context): {
 	return { mcpTools, customToolNameToSdk, customToolNameToPi };
 }
 
+// Pi's bash schema says "no default timeout", but the tool_call hook below applies one
+// to Claude's calls. Advertise what happens, so Claude asks for longer when it needs it (#270).
+const DEFAULT_BASH_TIMEOUT_SECONDS = 120;
+
+function advertisedParameters(tool: Tool): unknown {
+	const schema = tool.parameters as { properties?: Record<string, object> };
+	const timeout = schema.properties?.timeout;
+	if (tool.name !== "bash" || !timeout) return schema;
+	const exemption = schema.properties.background ? " Calls with background: true have no default." : "";
+	const description = `Timeout in seconds (optional; ${DEFAULT_BASH_TIMEOUT_SECONDS} when omitted). Set a higher value for commands that may take longer.${exemption}`;
+	return { ...schema, properties: { ...schema.properties, timeout: { ...timeout, description } } };
+}
+
 // Creates an MCP server that bridges pi tools to the SDK. Each tool handler
 // blocks on a Promise until pi delivers the tool result via streamSimple.
 // Handlers receive their toolCallId from Claude's tools/call _meta, so results
@@ -920,7 +933,7 @@ function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, 
 	const mcpTools = tools.map((tool) => ({
 		name: tool.name,
 		description: tool.description,
-		inputSchema: tool.parameters,
+		inputSchema: advertisedParameters(tool),
 		handler: async (toolCallId: string) => {
 			queryCtx.dispatchedToolCalls.add(toolCallId);
 			if (queryCtx.pendingResults.has(toolCallId)) {
@@ -2417,7 +2430,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("tool_call", (event, ctx) => {
 		if (isToolCallEventType("bash", event) && event.input.timeout == null && ctx.model?.provider === PROVIDER_ID
 			&& (event.input as { background?: unknown }).background !== true) {
-			event.input.timeout = 120;
+			event.input.timeout = DEFAULT_BASH_TIMEOUT_SECONDS;
 		}
 	});
 

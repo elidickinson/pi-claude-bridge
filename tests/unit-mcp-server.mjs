@@ -9,6 +9,8 @@
  */
 import { describe, it, before } from "node:test";
 import assert from "node:assert/strict";
+import { createBashTool } from "@earendil-works/pi-coding-agent";
+import { __test } from "../src/index.js";
 import { createToolServer } from "../src/mcp-server.js";
 
 const NESTED_TOOL_SCHEMA = {
@@ -297,5 +299,37 @@ describe("MCP tool invocation", () => {
 		const res = await callTool("strict", "toolu_y", { count: "not-a-number", extra: 1 });
 		assert.ok(called, "handler must run — pi validates and executes tools, not the MCP layer");
 		assert.strictEqual(res.result.content[0].text, "ran");
+	});
+});
+
+describe("bash timeout advertisement", () => {
+	const listTool = async (tool) => {
+		const { request } = await connectClient(__test.buildMcpServers([tool], {})["custom-tools"]);
+		return (await request("tools/list", {})).result.tools[0];
+	};
+
+	// The bridge's tool_call hook limits these calls to 120s; pi's schema says there is no default.
+	it("tells Claude about the default the bridge applies, leaving pi's tool alone", async () => {
+		const bash = createBashTool(process.cwd());
+		const before = JSON.stringify(bash.parameters);
+		const { inputSchema } = await listTool(bash);
+		assert.match(inputSchema.properties.timeout.description, /120/);
+		assert.doesNotMatch(JSON.stringify(inputSchema), /no default timeout/);
+		assert.deepEqual(inputSchema.properties.command, JSON.parse(before).properties.command);
+		assert.equal(JSON.stringify(bash.parameters), before);
+	});
+
+	it("mentions the background exemption only when bash has that parameter", async () => {
+		const bash = createBashTool(process.cwd());
+		assert.doesNotMatch((await listTool(bash)).inputSchema.properties.timeout.description, /background/);
+		const parameters = { ...bash.parameters, properties: { ...bash.parameters.properties, background: { type: "boolean" } } };
+		assert.match((await listTool({ ...bash, parameters })).inputSchema.properties.timeout.description, /background/);
+	});
+
+	it("leaves other tools' timeouts and a bash without one alone", async () => {
+		const parameters = { type: "object", properties: { timeout: { type: "number", description: "Own timeout" } } };
+		assert.deepEqual((await listTool({ name: "fetch", description: "", parameters })).inputSchema, parameters);
+		const noTimeout = { type: "object", properties: { command: { type: "string" } } };
+		assert.deepEqual((await listTool({ name: "bash", description: "", parameters: noTimeout })).inputSchema, noTimeout);
 	});
 });
