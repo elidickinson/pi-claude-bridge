@@ -10,7 +10,7 @@ import type { AssistantMessage, AssistantMessageEventStream, Model, SimpleStream
 import type { McpResult } from "./extract-tool-results.js";
 import type { PromptStream } from "./prompt-stream.js";
 import { LiveRecording } from "./session-sync.js";
-import type { RateLimitInfo } from "./rate-limit.js";
+import type { RateLimitInfo, RateLimitRejection } from "./rate-limit.js";
 
 export function newAssistantOutput(model: Model<any>, text: string, stopReason: AssistantMessage["stopReason"], errorMessage?: string): AssistantMessage {
 	return {
@@ -88,7 +88,7 @@ export class QueryContext {
 	bindRunSignal: ((signal: AbortSignal | undefined, runStream: AssistantMessageEventStream) => void) | null = null;
 	/** Last rate-limit rejection seen on this query. Claude Code sends it just before the
 	 *  failure it caused, which is the only thing tying the two together. */
-	rateLimitRejection: { rateLimitType?: string; resetsAt?: number } | null = null;
+	rateLimitRejection: RateLimitRejection | null = null;
 	/** pi session this query serves, from SimpleStreamOptions.sessionId at fresh-query
 	 *  setup. A bridge process serves several pi sessions at once (subagents run their
 	 *  own AgentSessions), and history rewrites must only discard the rewriting
