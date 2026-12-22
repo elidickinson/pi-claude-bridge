@@ -2,7 +2,10 @@
 // the context-file excludes, the effort mapping and how its failures read.
 
 import type { EffortLevel, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Applied to every Claude Code subprocess the bridge spawns — provider and compact
 // summary. One place, so a guard is added once rather than twice, and so a missing
@@ -105,15 +108,32 @@ let bundledExecutable: string | null | undefined;
 // (pnpm) work. Platform packages declare their libc, so normally only one Linux
 // variant is installed and the libc check runs only when both are. Undefined
 // when none is found: the SDK then reports its own error.
+// Compiled Bun hosts can import the SDK but fail to resolve its entry (#308).
+// Anchor platform-package lookup at the nearest installed SDK in that case.
+export function sdkRequire(moduleUrl = import.meta.url): NodeJS.Require {
+	try {
+		return createRequire(createRequire(moduleUrl).resolve(SDK_PACKAGE));
+	} catch (entryError) {
+		let dir = dirname(fileURLToPath(moduleUrl));
+		for (;;) {
+			const manifest = join(dir, "node_modules", SDK_PACKAGE, "package.json");
+			if (existsSync(manifest)) return createRequire(manifest);
+			const parent = dirname(dir);
+			if (parent === dir) throw entryError;
+			dir = parent;
+		}
+	}
+}
+
 export function bundledClaudeExecutable(): string | undefined {
 	if (bundledExecutable === undefined) {
-		const sdkRequire = createRequire(createRequire(import.meta.url).resolve(SDK_PACKAGE));
+		const requireFromSdk = sdkRequire();
 		const { platform, arch } = process;
 		const packages = platform === "android" ? [`${SDK_PACKAGE}-linux-${arch}-android`]
 			: platform === "linux" ? [`${SDK_PACKAGE}-linux-${arch}`, `${SDK_PACKAGE}-linux-${arch}-musl`]
 			: [`${SDK_PACKAGE}-${platform}-${arch}`];
 		const found = packages.flatMap((name) => {
-			try { return [sdkRequire.resolve(`${name}/claude${platform === "win32" ? ".exe" : ""}`)]; } catch { return []; }
+			try { return [requireFromSdk.resolve(`${name}/claude${platform === "win32" ? ".exe" : ""}`)]; } catch { return []; }
 		});
 		const musl = found.length > 1 && (process.report.getReport() as { header?: { glibcVersionRuntime?: string } }).header?.glibcVersionRuntime === undefined;
 		bundledExecutable = found[musl ? 1 : 0] ?? null;

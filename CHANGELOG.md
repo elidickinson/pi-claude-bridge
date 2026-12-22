@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Fix: SDK lookup works when pi runs as a compiled binary (#308)** — Finding Claude Code's bundled binary no longer relies solely on `createRequire(import.meta.url).resolve()`; when that fails (as under a compiled Bun host), it walks up from the module's directory to the SDK's `package.json` instead. Nested (pnpm) installs and explicit `pathToClaudeCodeExecutable` overrides are unchanged, and a genuinely missing SDK still errors.
+
 ## 0.13.4 — 2026-12-22
 
 - **Add: 1M context for Opus 5.6 and Sonnet 5.6 (#334)** — Request `[1m]` explicitly so Claude Code no longer limits these models to 200K in the bridge. Thanks @jacargentina and @williamleong.
