@@ -41,6 +41,7 @@ const CONTEXT_BEARING = new Set([
 	"model",
 	"session_context",
 	"date",
+	// A stale one after an account switch is harmless: CC appends a new one when the org changes.
 	"credential_org",
 	"total_tokens_reminder",
 ]);
