@@ -1,6 +1,6 @@
 # Changelog
 
-## UNRELEASED
+## 0.13.4 — 2026-12-22
 
 - **Add: 1M context for Opus 5.6 and Sonnet 5.6 (#334)** — Request `[1m]` explicitly so Claude Code no longer limits these models to 200K in the bridge. Thanks @jacargentina and @williamleong.
 - **Fix: a rebuild with unchanged history can read back Claude Code's cached prompt** — The bridge now carries Claude Code's context attachment records (`environment`, `model`, `session_context`, `date`, `credential_org`, `total_tokens_reminder`) and their `rendered` fields across a full import or a prefix-write's unchanged suffix when the model, system prompt and cwd are unchanged, so the rebuilt request matches the old cached prefix. Compaction rebuilds still rewrite history and stay cold.
