@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Fix: loads on hosts whose pi-ai compat shim lacks `registerApiProvider`** — Direct pi-ai registration is now guarded by a namespace check and skipped when the export is missing, so session traffic still works through `registerProvider` instead of the whole bridge failing to load.
+
 ## 0.13.4 — 2026-12-22
 
 - **Add: 1M context for Opus 5.6 and Sonnet 5.6 (#334)** — Request `[1m]` explicitly so Claude Code no longer limits these models to 200K in the bridge. Thanks @jacargentina and @williamleong.
