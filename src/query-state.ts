@@ -6,7 +6,8 @@
 //
 // Extracted from index.ts so tests can import without activating the extension.
 
-import type { AssistantMessage, AssistantMessageEventStream, Model, SimpleStreamOptions, ToolCallArgumentsStream } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEventStream, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { ToolCallArgumentsStreamLike } from "./tool-call-arguments.js";
 import type { McpResult } from "./extract-tool-results.js";
 import type { PromptStream } from "./prompt-stream.js";
 import { LiveRecording } from "./session-sync.js";
@@ -124,7 +125,7 @@ export class QueryContext {
 	 *  messages. The SDK hands it over one block per message, all under this id. */
 	turnFallbackMessageId: string | undefined;
 	/** Incremental JSON parsers for toolCall blocks still streaming, keyed by block. */
-	turnToolArgStreams = new Map<object, ToolCallArgumentsStream>();
+	turnToolArgStreams = new Map<object, ToolCallArgumentsStreamLike>();
 
 	get turnBlocks(): Array<any> {
 		if (!this.turnOutput) throw new Error("turnBlocks accessed before resetTurnState");

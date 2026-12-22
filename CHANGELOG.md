@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Fix: loads on Pi shims without `ToolCallArgumentsStream`** — The bridge resolves that pi-ai class at runtime and falls back to its own incremental argument parser when the shim does not export it, instead of failing to load.
+
 ## 0.13.4 — 2026-12-22
 
 - **Add: 1M context for Opus 5.6 and Sonnet 5.6 (#334)** — Request `[1m]` explicitly so Claude Code no longer limits these models to 200K in the bridge. Thanks @jacargentina and @williamleong.
