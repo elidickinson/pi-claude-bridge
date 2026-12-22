@@ -12,22 +12,39 @@ import {
 	getCurrentTools,
 	getSystemMessageText,
 	type Context,
+	type UserMessage,
 } from "@earendil-works/pi-ai";
 
-/**
- * Restore the prompt and tools fields expected by the bridge and remove prompt-state
- * messages from conversation history. Contexts without system messages are returned
- * unchanged because systemless one-off calls already use the bridge-compatible shape.
- */
+// OMP passes reminders alongside user turns, with the same content shape.
+type DeveloperMessage = Omit<UserMessage, "role"> & { role: "developer" };
+
+/** Normalize host input before splitting the current prompt from replayed history. */
 export function toBridgeContext(context: Context): Context {
-	if (!context.messages.some((message) => message.role === "system")) return context;
-	const head = getCurrentSystemMessage(context.messages);
-	const tools = getCurrentTools(context.messages);
+	const input: readonly (Context["messages"][number] | DeveloperMessage)[] = context.messages;
+	let messages = context.messages;
+	let hasSystem = false;
+	for (let i = 0; i < input.length; i++) {
+		const message = input[i];
+		if (message.role === "system") hasSystem = true;
+		if (message.role !== "developer") continue;
+		// Keep reminders in turn order, without changing the host's transcript.
+		if (messages === context.messages) messages = messages.slice();
+		messages[i] = { ...message, role: "user" };
+	}
+	if (!hasSystem) {
+		// OMP supplies prompt sections separately. The SDK expects one string.
+		if (Array.isArray(context.systemPrompt)) {
+			return { ...context, messages, systemPrompt: context.systemPrompt.join("\n\n") };
+		}
+		return messages === context.messages ? context : { ...context, messages };
+	}
+	const head = getCurrentSystemMessage(messages);
+	const tools = getCurrentTools(messages);
 	return {
 		...context,
 		systemPrompt: head ? getSystemMessageText(head) || undefined : undefined,
 		tools: tools.length > 0 ? tools : undefined,
-		messages: nonSystemMessages(context.messages),
+		messages: nonSystemMessages(messages),
 	};
 }
 

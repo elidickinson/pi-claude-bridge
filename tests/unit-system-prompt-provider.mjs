@@ -25,11 +25,14 @@ function activate() {
 const model = () => provider.models.find((m) => m.id.includes("haiku")) ?? provider.models[0];
 const head = (opts) => { const state = buildSystemPromptState(opts); return { role: "system", content: state.content, sections: state.sections, timestamp: 0 }; };
 const user = (text) => ({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
+const developer = (text) => ({ role: "developer", content: [{ type: "text", text }], timestamp: 2 });
 const say = (text) => ({ role: "assistant", content: [{ type: "text", text }], provider: model().provider, timestamp: 1 });
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 const sentSystemText = () => (requestSystems.at(-1) ?? []).map((b) => b.text ?? "").join("\n");
+const sentMessagesText = () => JSON.stringify(requestMessages.at(-1) ?? []);
+const countOccurrences = (haystack, needle) => haystack.split(needle).length - 1;
 
-const launches = [], requestSystems = [], env = {};
+const launches = [], requestSystems = [], requestMessages = [], env = {};
 const server = createServer(async (request, response) => {
 	const chunks = [];
 	for await (const chunk of request) chunks.push(chunk);
@@ -39,6 +42,7 @@ const server = createServer(async (request, response) => {
 	}
 	const body = JSON.parse(Buffer.concat(chunks).toString());
 	requestSystems.push(body.system);
+	requestMessages.push(body.messages);
 	const event = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
 	response.writeHead(200, { "content-type": "text/event-stream" });
 	response.end([
@@ -72,10 +76,10 @@ after(async () => {
 function writeConfig(providerConfig) {
 	writeFileSync(join(agentDir, "claude-bridge.json"), JSON.stringify({ provider: providerConfig }));
 }
-async function startTurn(sessionId, messages) {
+async function startTurn(sessionId, messages, context = {}) {
 	const ctx = { cwd, mode: "tui", ui: { notify: () => {} }, sessionManager: { getSessionId: () => sessionId }, modelRegistry: { getProvider: () => true }, getAllTools: () => [] };
 	for (const fn of handlers.session_start) fn({}, ctx);
-	const output = await provider.streamSimple(model(), { messages, tools: [] }, { sessionId }).result();
+	const output = await provider.streamSimple(model(), { messages, tools: [], ...context }, { sessionId }).result();
 	assert.equal(output.stopReason, "stop", output.errorMessage);
 	return output;
 }
@@ -133,4 +137,32 @@ it("switching the preset changes the digest and re-imports the session", { timeo
 	assert.notEqual(switched.ccSessionId, first.ccSessionId, "a changed prompt takes a full import into a new CC session");
 	assert.equal(launches.at(-1).forkSession, undefined, "a prompt change is a full import, not a fork");
 	assert.equal(launches.at(-1).resume, switched.ccSessionId, "the full import resumes the new CC session");
+});
+
+it("OMP array systemPrompt outside the transcript joins sections into the preset append", { timeout: 120_000 }, async () => {
+	writeConfig({});
+	activate();
+	__test.resetSharedSession();
+	await startTurn("sp-array-system-prompt", [user("Hey")], { systemPrompt: ["first section", "second section"] });
+	const systemPrompt = launches.at(-1).systemPrompt;
+	assert.equal(typeof systemPrompt.append, "string", "preset append is a string, not the array");
+	assert.deepEqual(systemPrompt, { type: "preset", preset: "claude_code", append: "first section\n\nsecond section" });
+	const sent = sentSystemText();
+	assert.ok(sent.indexOf("first section") >= 0 && sent.indexOf("first section") < sent.indexOf("second section"), "sections reach the server in order");
+	assert.equal(countOccurrences(sent, "first section"), 1, "first section reaches the server once");
+	assert.equal(countOccurrences(sent, "second section"), 1, "second section reaches the server once");
+	assert.equal(countOccurrences(sentMessagesText(), "Hey"), 1, "the user message reaches the server once");
+});
+
+it("trailing developer system-reminder reaches the local server once, after the user message", { timeout: 120_000 }, async () => {
+	writeConfig({});
+	activate();
+	__test.resetSharedSession();
+	const reminder = "<system-reminder>developer reminder marker</system-reminder>";
+	await startTurn("sp-developer-reminder", [head({ cwd }), user("Hey"), developer(reminder)]);
+	assert.ok(sentSystemText().includes(buildSystemPrompt({ cwd })), "ordinary system prompt is unchanged");
+	const sent = sentMessagesText();
+	assert.ok(sent.indexOf("Hey") >= 0 && sent.indexOf("Hey") < sent.indexOf(reminder), "reminder reaches the server after the user message");
+	assert.equal(countOccurrences(sent, "Hey"), 1, "the user message reaches the server once");
+	assert.equal(countOccurrences(sent, reminder), 1, "the developer reminder reaches the server once");
 });
