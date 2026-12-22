@@ -630,7 +630,7 @@ test("resumeSessionAt + forkSession keeps the cut UUIDs and leaves the ancestor 
 });
 
 test("CC drops assistant records with no visible block on load, so they are no resume point (#311)", { timeout: 120_000 }, async () => {
-	// src/session-sync.ts visibleReply mirrors CC's AQs: thinking and placeholder
+	// src/convert.ts visibleReply mirrors CC's AQs: thinking and placeholder
 	// text are not visible, and a record survives only through a visible sibling
 	// sharing its message.id. The bridge never anchors at a dropped record.
 	const requests = [];
@@ -667,7 +667,8 @@ test("CC drops assistant records with no visible block on load, so they are no r
 		assert.deepEqual(kept(plain.init), ["prompt", "sibling", "visible", "next", "last"], "CC changed which records it drops on load; revisit visibleReply");
 		const sent = JSON.stringify(requests.at(-1).messages);
 		for (const text of ["SIBLING-THINKING", "VISIBLE-TEXT", "LAST-MARK"]) assert.ok(sent.includes(text), text);
-		for (const text of ["PLACEHOLDER-THINKING", "TAIL-THINKING"]) assert.ok(!sent.includes(text), text);		for (const [at, expected] of [["sibling", ["prompt", "sibling"]], ["visible", ["prompt", "sibling", "visible"]]]) {
+		for (const text of ["PLACEHOLDER-THINKING", "TAIL-THINKING"]) assert.ok(!sent.includes(text), text);
+		for (const [at, expected] of [["sibling", ["prompt", "sibling"]], ["visible", ["prompt", "sibling", "visible"]]]) {
 			const forked = await collect(query({ prompt: `Reply OK at ${at}.`, options: { ...options, resumeSessionAt: ids[at] } }));
 			assert.equal(forked.result?.subtype, "success", `${at}: ${JSON.stringify(forked.result)}`);
 			assert.deepEqual(kept(forked.init), expected, at);

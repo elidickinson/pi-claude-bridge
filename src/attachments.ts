@@ -52,8 +52,6 @@ const CARRIED_RECORD_FIELDS = [
 	"renderedRole",
 	"renderedInHumanTurn",
 	"renderedBesideToolResult",
-	"renderedWithdrawn",
-	"textRewritten",
 ] as const;
 
 export type CarriedAttachment = {
@@ -172,7 +170,9 @@ export function normalizeAnchors(records: readonly JsonlRecord[], uuids: readonl
 		if (typeof record.uuid === "string") byUuid.set(record.uuid, record);
 	}
 	// A retry's multi-block record is addressed under its uuid with the last 12
-	// hex digits replaced by the block index (see findBoundary in session-transcript).
+	// hex digits replaced by the block index. Same lookup as findBoundary in
+	// session-transcript, except it does not match a steer's queued_command by
+	// source_uuid: a record with the uuid itself is preferred here.
 	const byBlock = (uuid: string): Rec | undefined => {
 		const block = Number.parseInt(uuid.slice(24), 16);
 		if (Number.isNaN(block)) return undefined;

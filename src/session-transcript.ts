@@ -5,9 +5,9 @@ import { getSessionPath, parseJsonl, type JsonlRecord, type Session, type ToolRe
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Message as PiMessage } from "@earendil-works/pi-ai";
-import { sanitizeToolId } from "./convert.js";
+import { sanitizeToolId, visibleReply } from "./convert.js";
 import { digestMessage } from "./message-digests.js";
-import { validateRecording, visibleReply, type Recording, type SessionState } from "./session-sync.js";
+import { validateRecording, type Recording, type SessionState } from "./session-sync.js";
 
 const AUDIT = new Set(["api-request", "api-request-shape", "api-request-blob"]);
 type RecordEntry = JsonlRecord & { uuid?: string; parentUuid?: string | null; attachment?: { type: string; source_uuid?: string } };
@@ -54,12 +54,29 @@ function hidden(record: RecordEntry): boolean {
 	return record.type === "assistant" && !(Array.isArray(content) && visibleReply(content));
 }
 
-/** Whether the record an anchor names is gone from the file or one CC drops on
- *  load. Reuse and resume judge the record itself, so an absent one counts as
- *  hidden and the caller rebuilds. */
-export function hiddenAt(records: readonly RecordEntry[], uuid: string | null): boolean {
+/** Whether the record an anchor names is gone from the file, one CC drops on
+ *  load, or kept. Reuse and resume judge the record itself, so the caller
+ *  rebuilds unless it is visible. */
+function anchorState(records: readonly RecordEntry[], uuid: string | null): "absent" | "hidden" | "visible" {
 	const index = uuid ? findBoundary(records, uuid) : -1;
-	return index < 0 || hidden(records[index]);
+	return index < 0 ? "absent" : hidden(records[index]) ? "hidden" : "visible";
+}
+
+/** anchorState without parsing the whole transcript: read only the anchor's
+ *  line when it is a record uuid, else fall back to block-index lookup. */
+export function anchorStateAt(state: Pick<SessionState, "ccSessionId" | "cwd">, uuid: string | null): "absent" | "hidden" | "visible" {
+	if (!uuid) return "absent";
+	const text = readFileSync(getSessionPath(state.ccSessionId, state.cwd, process.env.CLAUDE_CONFIG_DIR), "utf8");
+	const needle = `"uuid":"${uuid}"`;
+	for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + needle.length)) {
+		const start = text.lastIndexOf("\n", at) + 1;
+		const end = text.indexOf("\n", at);
+		try {
+			const record = JSON.parse(text.slice(start, end < 0 ? undefined : end)) as RecordEntry;
+			if (record.uuid === uuid && !AUDIT.has(record.type)) return hidden(record) ? "hidden" : "visible";
+		} catch (error) { if (!(error instanceof SyntaxError)) throw error; } // a torn final line
+	}
+	return anchorState(readTranscript(state), uuid);
 }
 
 export function resolveCut(records: readonly RecordEntry[], uuid: string | null): { uuid: string; index: number } {

@@ -7,16 +7,16 @@ import { createSession, deleteSession, getSessionPath, type AssistantRecord } fr
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname } from "path";
-import { PROVIDER_ID, messageContentToText } from "./convert.js";
+import { PROVIDER_ID, messageContentToText, visibleReply } from "./convert.js";
 import { QueryProcess } from "./query-process.js";
-import { hiddenAt, readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
+import { anchorStateAt, readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
 import { debugLogPath, diagLogPath } from "./log-paths.js";
 import { applyLongContext, buildModels, claudeCodeModelId, extraUsageByChoice, type LongContextSettings } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { digestMessage } from "./message-digests.js";
-import { compareHistory, copyRecording, importHistory, LiveRecording, visibleReply, type Recording, type SessionState } from "./session-sync.js";
+import { compareHistory, copyRecording, importHistory, LiveRecording, type Recording, type SessionState } from "./session-sync.js";
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
@@ -635,6 +635,7 @@ function syncSharedSession(
 	const mayInline = lastPrior !== undefined && lastPrior.role !== "assistant";
 	// A stdin resume after a recorded hidden reply would replay CC's retry prompt.
 	let stdinAfterHiddenReply = false;
+	let missingAnchor = false;
 	let transcript: ReturnType<typeof readTranscript> | undefined;
 	if (state && compared.equal && !mayInline) {
 		let recordedTail = priors.length - 1;
@@ -642,8 +643,9 @@ function syncSharedSession(
 		// Judge the record CC loads, not pi's message: after a max-tokens
 		// continuation pi merges a visible reply whose tail record CC drops.
 		if (priors[recordedTail]?.role === "assistant") {
-			transcript = readTranscript(state);
-			stdinAfterHiddenReply = hiddenAt(transcript, state.uuids[recordedTail]);
+			const anchor = anchorStateAt(state, state.uuids[recordedTail]);
+			stdinAfterHiddenReply = anchor !== "visible";
+			missingAnchor = anchor === "absent";
 		}
 	}
 	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
@@ -661,9 +663,9 @@ function syncSharedSession(
 	// The cut names a record CC would drop on load: resume nothing of this file.
 	const hiddenCut = (row === 6 || row === 7) && !cut;
 	if (hiddenCut) row = 5;
-	const reason = hiddenCut ? "hidden-cut" : writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
+	const reason = hiddenCut ? (missingAnchor ? "missing-anchor" : "hidden-cut") : writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
 		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
-		: row === 4 ? "equal-digests" : compared.equal ? (state.dirtyTail ? "dirty-tail" : "stdin-after-hidden-reply") : "history-difference";
+		: row === 4 ? "equal-digests" : compared.equal ? (state.dirtyTail ? "dirty-tail" : missingAnchor ? "missing-anchor" : "stdin-after-hidden-reply") : "history-difference";
 	const decision = (path: string, after: string) => {
 		traceStrict("decision", {
 			callId: traceCallId, piSessionId: piSessionId ?? null, row, path, reason,

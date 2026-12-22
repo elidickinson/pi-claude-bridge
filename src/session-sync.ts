@@ -6,8 +6,6 @@ import { convertPiMessages, visibleReply } from "./convert.js";
 import { digestMessage, digestMessages } from "./message-digests.js";
 import { placeCarriedAttachments, type CarriedAttachment, type PlacedAttachment } from "./attachments.js";
 
-export { visibleReply } from "./convert.js";
-
 export interface Recording {
 	digests: string[];
 	uuids: (string | null)[];
@@ -60,8 +58,6 @@ export function compareHistory(priors: readonly PiMessage[], recorded: Recording
 	}
 	return { commonPrefix, cutCount, equal: commonPrefix === priors.length && commonPrefix === recorded.digests.length };
 }
-
-/** Text Claude Code treats as empty: its own placeholders (2.1.321: qf, oRt). */
 
 function updatePendingTools(pending: Set<string>, message: PiMessage): void {
 	if (message.role === "assistant" && message.content.length) {
