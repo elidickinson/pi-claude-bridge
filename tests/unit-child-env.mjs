@@ -59,9 +59,65 @@ describe("Claude Code child environment", () => {
 		assert.deepEqual(env, { ...kept, HTTPS_PROXY: "http://proxy", ...__test.CC_CHILD_ENV });
 	});
 
-	it("refuses a provider env that would move Claude Code's session files", () => {
+	it("refuses a provider env that would move Claude Code's session files (including Windows HOMEDRIVE/HOMEPATH)", () => {
 		assert.throws(() => __test.ccChildEnv({ CLAUDE_CONFIG_DIR: "/elsewhere" }, config), /CLAUDE_CONFIG_DIR/);
 		assert.throws(() => __test.ccChildEnv({ home: "/elsewhere" }, config), /home/);
+		assert.throws(() => __test.ccChildEnv({ userprofile: "C:\\Users\\other" }, config), /userprofile/);
+		assert.throws(() => __test.ccChildEnv({ HOMEDRIVE: "D:" }, config), /HOMEDRIVE/);
+		assert.throws(() => __test.ccChildEnv({ homepath: "\\Users\\other" }, config), /homepath/);
+	});
+
+	it("unconditionally strips CLAUDE_ENV_FILE and parent IPC/exec hooks even when CLAUDECODE is unset, and rejects them in overrides", () => {
+		const parent = {
+			...config,
+			CLAUDE_ENV_FILE: "/tmp/hook-env.sh",
+			Claude_Code_Messaging_Socket: "/tmp/parent.sock",
+			CLAUDE_CODE_MESSAGING_TOKEN: "secret-tok",
+			CLAUDE_CODE_EXECPATH: "/tmp/custom-cc",
+			CLAUDE_CODE_SSE_PORT: "9999",
+			CLAUDE_AGENT_SDK_DISABLE_MCP_MANIFESTS: "1",
+			CLAUDE_CODE_ENTRYPOINT: "claude-vscode",
+			TRACEPARENT: "00-user",
+		};
+		const env = __test.ccChildEnv(undefined, parent);
+		assert.deepEqual(env, {
+			...config,
+			CLAUDE_CODE_ENTRYPOINT: "claude-vscode",
+			TRACEPARENT: "00-user",
+			...__test.CC_CHILD_ENV,
+		});
+		assert.throws(() => __test.ccChildEnv({ CLAUDE_ENV_FILE: "/tmp/injected.sh" }, config), /CLAUDE_ENV_FILE/);
+		assert.throws(() => __test.ccChildEnv({ claude_code_messaging_socket: "/tmp/s" }, config), /claude_code_messaging_socket/);
+		assert.throws(() => __test.ccChildEnv({ CLAUDE_AGENT_SDK_DISABLE_MCP_MANIFESTS: "1" }, config), /CLAUDE_AGENT_SDK_DISABLE_MCP_MANIFESTS/);
+	});
+
+	it("matches and deletes mixed-case environment keys case-insensitively on blanking, override, parent stripping, and CC_CHILD_ENV guards", () => {
+		const mixedParent = {
+			Anthropic_Api_Key: "leaked-mixed-key",
+			Anthropic_Base_Url: "http://attacker.invalid",
+			enable_claudeai_mcp_servers: "1",
+			ClAuDeCoDe: "1",
+			claude_code_session_id: "parent-sess",
+		};
+		const env = __test.ccChildEnv(
+			{
+				ANTHROPIC_API_KEY: "",
+				ANTHROPIC_BASE_URL: "https://api.example.test",
+				disable_auto_compact: "0",
+				enable_claudeai_mcp_servers: "1",
+			},
+			mixedParent,
+		);
+		assert.equal(env.Anthropic_Api_Key, undefined);
+		assert.equal(env.ANTHROPIC_API_KEY, undefined);
+		assert.equal(env.Anthropic_Base_Url, undefined);
+		assert.equal(env.ANTHROPIC_BASE_URL, "https://api.example.test");
+		assert.equal(env.ClAuDeCoDe, undefined);
+		assert.equal(env.claude_code_session_id, undefined);
+		assert.equal(env.disable_auto_compact, undefined);
+		assert.equal(env.enable_claudeai_mcp_servers, undefined);
+		assert.equal(env.DISABLE_AUTO_COMPACT, "1");
+		assert.equal(env.ENABLE_CLAUDEAI_MCP_SERVERS, "0");
 	});
 
 	it("passes the request's env to the isolated summary query", async () => {
