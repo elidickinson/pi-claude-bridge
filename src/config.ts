@@ -6,12 +6,17 @@
 // so the extension always starts.
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { existsSync, readFileSync } from "fs";
-import { join } from "path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { dirname, join } from "path";
 
 export interface Config {
 	/** Removed: AskClaude is its own package. Read only to warn whoever still has it enabled. */
 	askClaude?: { enabled?: boolean };
+	/** Named Claude accounts for /claude-account: the OAuth token inline, or where it lives.
+	 *  Read from the file when needed (accounts.ts), so loadConfig never carries a token. */
+	accounts?: Record<string, { token?: string; tokenEnv?: string; tokenFile?: string }>;
+	/** Account picked with /claude-account. Written by the extension. */
+	activeAccount?: string;
 	/** Low-level Claude Agent SDK plumbing. Most users won't need these. */
 	provider?: {
 		strictMcpConfig?: boolean;
@@ -42,7 +47,7 @@ export interface Config {
 	};
 }
 
-function tryParseJson(path: string): Partial<Config> {
+export function tryParseJson(path: string): Partial<Config> {
 	if (!existsSync(path)) return {};
 	try {
 		return JSON.parse(readFileSync(path, "utf-8"));
@@ -64,6 +69,24 @@ export function settingSources(provider: Config["provider"] = {}): "user"[] {
 
 export function globalConfigPath(): string {
 	return join(getAgentDir(), "claude-bridge.json");
+}
+
+/** Persist the /claude-account choice, preserving every other field. A file that
+ *  doesn't parse is left alone rather than clobbered. */
+export function saveActiveAccount(name: string): boolean {
+	const path = globalConfigPath();
+	let existing: Partial<Config> = {};
+	if (existsSync(path)) {
+		try {
+			existing = JSON.parse(readFileSync(path, "utf-8"));
+		} catch (e) {
+			console.error(`claude-bridge: leaving ${path} alone, it does not parse: ${e}`);
+			return false;
+		}
+	}
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, `${JSON.stringify({ ...existing, activeAccount: name }, null, 2)}\n`);
+	return true;
 }
 
 export function loadConfig(): Config {

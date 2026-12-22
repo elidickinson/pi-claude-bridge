@@ -174,10 +174,22 @@ export interface ProviderSettings {
 /** The `provider` block of the bridge's global config (~/.pi/agent/claude-bridge.json).
  *  A missing or unparseable file reads as no settings. */
 export function loadProviderSettings(): ProviderSettings {
+	return { ...loadBridgeConfig().provider };
+}
+
+/** This fork's `askClaude` block: whether to register the tool, its description, and
+ *  whether the model may pick `full` mode. */
+export interface AskClaudeSettings {
+	enabled?: boolean;
+	description?: string;
+	allowFullMode?: boolean;
+}
+
+export function loadBridgeConfig(): { provider?: ProviderSettings; askClaude?: AskClaudeSettings; activeAccount?: string } {
 	const path = join(getAgentDir(), "claude-bridge.json");
 	if (!existsSync(path)) return {};
 	try {
-		return { ...JSON.parse(readFileSync(path, "utf-8")).provider };
+		return JSON.parse(readFileSync(path, "utf-8"));
 	} catch (e) {
 		console.error(`pi-claude-bridge-askclaude: failed to parse ${path}: ${e}`);
 		return {};

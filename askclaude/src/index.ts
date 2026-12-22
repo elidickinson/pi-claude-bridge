@@ -9,10 +9,11 @@ import { query, type SDKMessage, type SettingSource } from "@anthropic-ai/claude
 import { createSession, deleteSession } from "cc-session-io";
 import { Type } from "typebox";
 import {
-	CLAUDE_MD_EXCLUDES, ccChildEnv, convertPiMessages, debug, errorMessage, loadProviderSettings, makeCliDebugOptions,
+	CLAUDE_MD_EXCLUDES, ccChildEnv, convertPiMessages, debug, errorMessage, loadBridgeConfig, loadProviderSettings, makeCliDebugOptions,
 	QueryProcess, REASONING_TO_EFFORT, resultErrorText, type ProviderSettings,
 } from "./claude-code.js";
 import { buildActionSummary, type ToolCallState } from "./ui.js";
+import { settingsForAccount } from "../../src/accounts.js";
 
 type AskClaudeMode = "full" | "read" | "none";
 
@@ -57,6 +58,13 @@ const askClaudeParams = Type.Object({
 	thinking: Type.Optional(StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, { description: "Thinking effort level. Omit to use Claude Code's default." })),
 	isolated: Type.Optional(Type.Boolean({ description: "When true, Claude sees only this prompt (clean session). When false (default), Claude sees the recorded conversation history." })),
 });
+
+const askClaudeParamsWithoutFull = Type.Object({
+	...askClaudeParams.properties,
+	mode: Type.Optional(StringEnum(["read", "none"] as const, {
+		description: '"read" (default): questions about the codebase — review, analysis, explain. "none": general knowledge only (no file access).',
+	})),
+}) as unknown as typeof askClaudeParams;
 
 const ASKCLAUDE_DESCRIPTION = "Delegate to Claude Code for a second opinion or analysis (code review, architecture questions, debugging theories), or to autonomously handle a task. "
 	+ "Defaults to read-only mode — use full mode when the user wants to delegate a task that requires changes. Prefer to handle straightforward tasks yourself. "
@@ -144,7 +152,7 @@ async function promptAndWait(
 				cwd,
 				env: ccChildEnv(),
 				permissionMode: "bypassPermissions",
-				settings: { autoMemoryEnabled: options.provider?.autoMemoryEnabled ?? false, claudeMdExcludes: CLAUDE_MD_EXCLUDES },
+				settings: settingsForAccount({ autoMemoryEnabled: options.provider?.autoMemoryEnabled ?? false, claudeMdExcludes: CLAUDE_MD_EXCLUDES }, loadBridgeConfig().activeAccount),
 				// skills: [] suppresses Claude Code's own skill listing, a system-reminder naming
 				// every skill under the ~/.claude estate. Pi-side skills arrive via skillsBlock,
 				// which is meant to be the only channel.
@@ -234,7 +242,10 @@ export const __test = {
 };
 
 export default function (pi: ExtensionAPI) {
+	const askClaude = loadBridgeConfig().askClaude ?? {};
+	if (askClaude.enabled === false) return;
 	const provider = loadProviderSettings();
+	const fullModeAllowed = askClaude.allowFullMode !== false;
 	// Per factory call, so each pi session keeps its own. Every run fires
 	// before_agent_start before any tool executes, so it is current when used.
 	// The options object, not its skills: later handlers can still replace them.
@@ -246,8 +257,8 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "AskClaude",
 		label: "Ask Claude Code",
-		description: ASKCLAUDE_DESCRIPTION,
-		parameters: askClaudeParams,
+		description: askClaude.description ?? ASKCLAUDE_DESCRIPTION,
+		parameters: fullModeAllowed ? askClaudeParams : askClaudeParamsWithoutFull,
 		renderCall(args, theme) {
 			let text = theme.fg("mdLink", theme.bold("AskClaude "));
 			const tags = callTags(args);
@@ -298,6 +309,13 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const mode = params.mode ?? "read";
+			// Checked here too: ctx.executeTool can call the tool with any arguments.
+			if (mode === "full" && !fullModeAllowed) {
+				return {
+					content: [{ type: "text" as const, text: "Error: AskClaude full mode is disabled (askClaude.allowFullMode is false in claude-bridge.json)." }],
+					details: { error: true },
+				};
+			}
 			const isolated = params.isolated ?? false;
 			const toolCalls = new Map<string, ToolCallState>();
 			const start = Date.now();
