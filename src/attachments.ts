@@ -67,8 +67,6 @@ export type CarriedAttachment = {
 	fields?: Record<string, unknown>;
 };
 
-export type PlacedAttachment = ImportAttachment & { fields?: Record<string, unknown> };
-
 type Rec = Record<string, unknown>;
 
 /** A user record holding a prompt, as opposed to one holding tool results. */
@@ -224,7 +222,7 @@ export function placeCarriedAttachments(
 	carried: readonly CarriedAttachment[],
 	messages: readonly { role: string; content: unknown }[],
 	options: PlacementOptions = {},
-): PlacedAttachment[] {
+): ImportAttachment[] {
 	const prompts: { index: number; text: string }[] = [];
 	messages.forEach((msg, index) => {
 		if (msg.role !== "user") return;
@@ -240,7 +238,7 @@ export function placeCarriedAttachments(
 	});
 	const piToMessage = options.piToMessage ?? new Map((options.anchors ?? []).map((_, index) => [index, index]));
 
-	const attachments: PlacedAttachment[] = [];
+	const attachments: ImportAttachment[] = [];
 	for (const item of carried) {
 		const fields = item.fields ? { fields: item.fields } : {};
 		if (item.anchorUuid) {

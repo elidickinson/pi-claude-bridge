@@ -4,7 +4,7 @@ import type { Message as PiMessage } from "@earendil-works/pi-ai";
 import { repairWithOrigin, type Session, type ContentBlock, type ToolResultBlock, type UserContentBlock } from "cc-session-io";
 import { convertPiMessages, visibleReply } from "./convert.js";
 import { digestMessage, digestMessages } from "./message-digests.js";
-import { placeCarriedAttachments, type CarriedAttachment, type PlacedAttachment } from "./attachments.js";
+import { placeCarriedAttachments, type CarriedAttachment } from "./attachments.js";
 
 export interface Recording {
 	digests: string[];
@@ -66,24 +66,6 @@ function updatePendingTools(pending: Set<string>, message: PiMessage): void {
 	} else if (message.role === "toolResult") pending.delete(message.toolCallId);
 }
 
-/** `addAttachment` drops CC's `rendered`/`renderedRole` record fields, which are
- * the text CC actually sends; copy them onto the record it just appended. */
-function addCarriedAttachment(session: Session, attachment: PlacedAttachment): string {
-	const uuid = session.addAttachment(attachment.attachment);
-	if (!attachment.fields) return uuid;
-	const records = session.records;
-	let record: Record<string, unknown> | undefined;
-	for (let i = records.length - 1; i >= 0; i--) {
-		if (records[i].uuid === uuid) {
-			record = records[i] as Record<string, unknown>;
-			break;
-		}
-	}
-	if (!record || record.type !== "attachment") throw new Error(`addAttachment did not expose record ${uuid}`);
-	Object.assign(record, attachment.fields);
-	return uuid;
-}
-
 /** Emit the repaired messages ourselves: importMessages hides the write mapping
  * and can emit two records for a mixed user message. Track the actual writes.
  *
@@ -135,7 +117,7 @@ export function importHistory(session: Session, messages: PiMessage[], names?: M
 			}
 			if (rest.length) emit(session.addUserMessage(rest), sources);
 		}
-		for (const attachment of placed.filter((a) => a.afterIndex === i)) emit(addCarriedAttachment(session, attachment), sources);
+		for (const attachment of placed.filter((a) => a.afterIndex === i)) emit(session.addAttachment(attachment.attachment, { fields: attachment.fields }), sources);
 	}
 	const recorded: Recording = { digests: digestMessages(messages), uuids: [], cuttable: [] };
 	let boundary = -1;
