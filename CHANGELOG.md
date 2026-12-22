@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- **Fix: Claude Sonnet 5.6 and Opus 5.6 run with 1M context** — both were missing from the measured list and were registered at 200K.
 - **Add: serve several Claude Code accounts, one provider each (#57)** — `claude-bridge.json` takes an `accounts` list; each entry registers its own `claude-bridge-<id>/*` provider with its own `CLAUDE_CONFIG_DIR`, session files, plan settings and rate limits. `provider.claudeConfigDir` pins the default account. Configs without `accounts` behave exactly as before.
 
 ## 0.13.2 — 2026-11-30

@@ -57,6 +57,12 @@ The Mythos rows come from a later run, same options and auth:
   Nothing could bill to Extra Usage, so the cells go in the credits-off column.
 - Date: 2026-11-10
 
+The Sonnet 5.6 and Opus 5.6 rows come from a later run:
+
+- Claude Code 2.1.355 (installed executable, via `pathToClaudeCodeExecutable`)
+- Plan: Pro, two separate accounts, same results
+- Date: 2026-12-22
+
 ## Served context windows
 
 Four conditions, each run with the probe above. Values are tokens; `1M` =
@@ -72,6 +78,10 @@ the footnote below the table).
 | `claude-mythos-5-1[1m]`  | —                | —               | 1M               | —               |
 | `claude-fable-5-2`        | —                | —               | 1M               | —               |
 | `claude-fable-5-2[1m]`   | —                | —               | 1M               | —               |
+| `claude-sonnet-5-6`       | 1M               | —                | —                | —               |
+| `claude-sonnet-5-6[1m]`   | 1M               | —                | —                | —               |
+| `claude-opus-5-6`         | 1M               | —                | —                | —               |
+| `claude-opus-5-6[1m]`     | 1M               | —                | —                | —               |
 | `claude-sonnet-5-5`       | 1M               | 1M              | —                | —               |
 | `claude-sonnet-5-5[1m]`  | 1M               | 1M              | —                | —               |
 | `claude-opus-5-5`         | 1M               | 1M              | 1M               | —               |
