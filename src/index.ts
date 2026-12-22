@@ -20,7 +20,8 @@ import { compareHistory, copyRecording, importHistory, LiveRecording, visibleRep
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
-import { claudeCodeSettings, globalConfigPath, loadConfig, settingSources, type Config } from "./config.js";
+import { claudeCodeSettings, globalConfigPath, loadConfig, saveActiveAccount, settingSources, tryParseJson, type Config } from "./config.js";
+import { configuredAccounts, formatAccountStatus, mergeWindows, pickAccount, resolveToken, settingsForAccount } from "./accounts.js";
 import { collectCarriedAttachments } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
@@ -435,7 +436,7 @@ async function runIsolatedSummary(
 				// prompt. --safe-mode drops CLAUDE.md, skills, plugins, hooks and custom output
 				// styles (managed policy still applies); outputStyle covers built-in ones such
 				// as "Concise"; --disable-slash-commands keeps a prompt that starts with "/" literal.
-				settings: { outputStyle: "default" },
+				settings: settingsForAccount({ outputStyle: "default" }, activeAccount),
 				extraArgs: { "safe-mode": null, "disable-slash-commands": null },
 				tools: [],
 				strictMcpConfig: true,
@@ -832,6 +833,17 @@ function mapToolArgs(
 
 // Global (not query state):
 let piUI: ExtensionUIContext | null = null;
+
+// Account picked with /claude-account, and the usage windows reported while on it.
+let activeAccount: string | undefined;
+let accountWindows: Parameters<typeof formatAccountStatus>[1] = {};
+function currentAccount(): string | undefined {
+	return pickAccount(activeAccount, Object.keys(configuredAccounts()));
+}
+function showAccountStatus(): void {
+	const account = currentAccount();
+	piUI?.setStatus?.("claude-bridge-account", account === undefined ? undefined : formatAccountStatus(account, accountWindows));
+}
 setTraceNotifier((message) => {
 	debug(message);
 	piUI?.notify(message, "error");
@@ -1364,6 +1376,29 @@ function dropAbandonedStreamBlocks(c: QueryContext, why: string): void {
 	c.turnStreamOpen = false;
 }
 
+/** Warn when a model other than the requested one answered. Claude Code re-runs a
+ *  request its safeguards flag on another model (Opus 5.5 → Opus 4.8 for cyber),
+ *  marked by a `fallback` block, and later requests can route there directly with
+ *  only `model` telling. Nothing in pi shows either otherwise. */
+function noteServedModel(assistantMsg: any, model: Model<any>, c: QueryContext): void {
+	const served: string | undefined = assistantMsg.model;
+	if (!served) return;
+	const base = (id: string) => id.replace(/\[[^\]]*\]$/, "");
+	if (base(served) === base(model.id)) {
+		c.warnedServedModel = undefined;
+		return;
+	}
+	if (c.warnedServedModel === served) return;
+	c.warnedServedModel = served;
+	const flagged = assistantMsg.content.some((b: any) => b?.type === "fallback");
+	debug(`noteServedModel: requested ${model.id}, served by ${served}${flagged ? " (fallback block)" : ""}`);
+	piUI?.notify(
+		`Claude Code answered with ${served} instead of ${model.id}` +
+			(flagged ? " — its safeguards flagged the request and switched models." : "."),
+		"warning",
+	);
+}
+
 // The SDK always yields `assistant` messages (completed content blocks) after streaming.
 // When stream_events already delivered the content, this is a no-op. But after
 // resetTurnState (e.g. tool result delivery), if the next turn's assistant message
@@ -1401,6 +1436,7 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 		if (assistantMsg.usage && c.turnOutput) recordUsage(c.turnOutput, assistantMsg.usage, model, c.piSessionId);
 		return;
 	}
+	noteServedModel(assistantMsg, model, c);
 	const id = assistantMsg.id;
 	if (c.turnSawStreamEvent && (!id || id !== c.turnFallbackMessageId)) {
 		// Same id was already delivered; a new id is CC's non-streaming fallback.
@@ -1489,6 +1525,8 @@ async function consumeQuery(
 	const { traceQueryId } = queryCtx;
 	let capturedSessionId: string | undefined;
 	let failure: Error | undefined;
+	// Starts right after the query is built, so this is the account its settings carried.
+	const queryAccount = currentAccount();
 
 	for await (const message of sdkQuery) {
 		// CLAUDE_BRIDGE_RECORD_STREAM=<path> appends every SDK message consumeQuery
@@ -1577,7 +1615,14 @@ async function consumeQuery(
 		if (message.type === "rate_limit_event") {
 			const info = message.rate_limit_info;
 			debug("consumeQuery: rate_limit_event", JSON.stringify(info).slice(0, 300));
-			if (info) queryCtx.heldRateLimit = info;
+			if (info) {
+				queryCtx.heldRateLimit = info;
+				// A query started before a switch still reports the old account's usage.
+				if (queryAccount === currentAccount()) {
+					accountWindows = mergeWindows(accountWindows, info);
+					showAccountStatus();
+				}
+			}
 			await reportHeldRateLimit(queryCtx, model);
 			if (wasAborted() || queryCtx.discarded) break;
 			// CC sets isUsingOverage only when a rejected plan window is served from Extra
@@ -2108,13 +2153,13 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			// hit on every transition. Cost here is nil: the setting also strips
 			// CC's git-workflow guidance from its Bash tool prompt, but the provider
 			// path runs CC with `tools: []`, so those definitions never ship.
-			settings: {
+			settings: settingsForAccount({
 				...claudeCodeSettings(providerSettings),
 				claudeMdExcludes: CLAUDE_MD_EXCLUDES,
 				includeGitInstructions: false,
 				// A user's output style is persona text written for standalone Claude Code; pi owns the persona here.
 				outputStyle: "default",
-			},
+			}, activeAccount),
 			systemPrompt: providerSettings.systemPromptPreset
 				? { type: "preset", preset: providerSettings.systemPromptPreset, append: systemPromptText ?? undefined }
 				: systemPromptText ?? undefined,
@@ -2354,8 +2399,40 @@ export default function (pi: ExtensionAPI) {
 			g[ACTIVE_STREAM_SIMPLE_KEY] = undefined;
 		}
 	};
+	activeAccount = tryParseJson(globalConfigPath()).activeAccount;
+	const accountNames = () => Object.keys(configuredAccounts());
+	// Optional call: a host may not implement every API.
+	pi.registerCommand?.("claude-account", {
+		description: "Switch the Claude account (OAuth token) claude-bridge runs on",
+		getArgumentCompletions: (prefix) => accountNames().filter((n) => n.startsWith(prefix)).map((n) => ({ value: n, label: n })),
+		handler: async (args, ctx) => {
+			if (!accountNames().length) {
+				ctx.ui.notify(`claude-bridge: no accounts — add them under "accounts" in ${globalConfigPath()}`, "error");
+				return;
+			}
+			const name = args.trim() || await ctx.ui.select(`Claude account (now: ${currentAccount()})`, accountNames());
+			if (!name) return;
+			if (!accountNames().includes(name)) {
+				ctx.ui.notify(`claude-bridge: no account "${name}" — add it under "accounts" in ${globalConfigPath()}`, "error");
+				return;
+			}
+			try {
+				resolveToken(name, configuredAccounts()[name]);
+			} catch (e) {
+				ctx.ui.notify((e as Error).message, "error");
+				return;
+			}
+			activeAccount = name;
+			accountWindows = {};
+			showAccountStatus();
+			ctx.ui.notify(saveActiveAccount(name)
+				? `claude-bridge: next request runs on account "${name}"`
+				: `claude-bridge: switched to "${name}" for this session only — ${globalConfigPath()} does not parse`, "info");
+		},
+	});
 	pi.on("session_start", (event, ctx) => {
 		if (ctx.ui && ctx.hasUI !== false) piUI = ctx.ui;
+		showAccountStatus();
 		rememberSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
 			clearSession(`session_start:${event.reason}`);

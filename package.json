@@ -53,7 +53,8 @@
   },
   "pi": {
     "extensions": [
-      "./src/index.ts"
+      "./src/index.ts",
+      "./askclaude/src/index.ts"
     ]
   }
 }

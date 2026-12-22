@@ -2,6 +2,9 @@
 
 ## UNRELEASED
 
+- **Add (fork): switchable accounts and plan usage in the status bar** — `/claude-account` picks which OAuth token from `accounts` Claude Code runs on; the status bar shows the account with its 5h / 7d usage. AskClaude uses the same account.
+- **Add (fork): warn when another model answered** — Claude Code re-runs a request its safeguards flag on a fallback model; the bridge now says so once per switch.
+- **Add (fork): AskClaude is loaded with the bridge** — It keeps the `askClaude` settings `enabled`, `description` and `allowFullMode`.
 - **Fix: 1M context for Opus 5.6 and Sonnet 5.6 (#334)** — Request `[1m]` explicitly so Claude Code no longer limits these models to 200K in the bridge.
 - **Fix: cut resolution keeps a sibling attachment sharing a parent** — Raised in #327; not seen in real transcripts. Thanks @Oskii.
 - **Fix: no 400 loop when the last turn converts to nothing (#248)** — A rebuilt session whose tail was thinking from another provider, or a reply cut off mid-thought, ended on a placeholder the API rejects, and every retry failed the same way. That turn is now dropped, in the provider and in AskClaude. Thanks @vnetmx.
