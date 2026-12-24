@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Add: register model ids a gateway or router serves (`models.json`)** — Add entries under `providers["claude-bridge"].models` in `~/.pi/agent/models.json`; they register after the catalog. Give each entry `api` and `baseUrl` set to `claude-bridge` (at provider or model level). Catalog ids keep the catalog's metadata and 1M policy; additive models keep their declared window and token limit, and the bridge never applies its `[1m]` rewrite to them.
+
 ## 0.13.4 — 2026-12-22
 
 - **Add: 1M context for Opus 5.6 and Sonnet 5.6 (#334)** — Request `[1m]` explicitly so Claude Code no longer limits these models to 200K in the bridge. Thanks @jacargentina and @williamleong.
