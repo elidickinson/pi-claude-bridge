@@ -7,6 +7,17 @@ import { MCP_TOOL_PREFIX } from "./skills.js";
 
 export const PROVIDER_ID = "claude-bridge";
 
+/** Text Claude Code treats as empty: its own placeholders (2.1.321: qf, oRt). */
+const PLACEHOLDER_TEXT = new Set(["", "(no content)", "[Empty text removed]"]);
+
+/** Claude Code drops an assistant record with no block its AQs counts visible
+ * when it loads a transcript, so the bridge never cuts or resumes at one: a
+ * block is visible unless it is thinking or placeholder text. Takes pi's
+ * blocks or Claude Code's. */
+export function visibleReply(blocks: readonly { type: string; text?: string }[]): boolean {
+	return blocks.some((b) => b.type !== "thinking" && b.type !== "redacted_thinking" && (b.type !== "text" || !PLACEHOLDER_TEXT.has((b.text ?? "").trim())));
+}
+
 export function sanitizeToolId(id: string, cache: Map<string, string>): string {
 	const existing = cache.get(id);
 	if (existing) return existing;
@@ -104,25 +115,12 @@ export function convertPiMessages(
 		sources.set(message, [index]);
 	};
 	const sanitizedIds = new Map();
-	// Anthropic's API requires the conversation to end on a user turn, and 400s
-	// otherwise ("the last turn in the conversation [must] be a user message").
-	// The LATEST assistant message in `messages` is the one this bites: if every
-	// block it carries is unreplayable — a thinking block from a provider other
-	// than claude-bridge, or one that is ours but never got a signature because
-	// the stream was cut mid-thought — the placeholder branch below leaves it
-	// content-free at the conversation's tail, and Claude Code retries that shape
-	// as an interrupted turn forever. Drop it instead, as an aborted turn is
-	// dropped. Only a result that converts to nothing is dropped: a trailing turn
-	// that still carries text or a tool call resumes normally, and removing it
-	// would delete content Claude Code had already shown.
-	//
-	// Precomputed once, before the loop: "latest assistant message" means the
-	// last index in the *given* array with role "assistant", not literally
-	// messages.length-1 — a user message or tool result may follow it in an
-	// arbitrary slice (settledPrefixes in diag/lib/write-path.mjs accounts
-	// for exactly this). A turn with no content is skipped: the branch below
-	// drops those as aborted, so it can never be the message that lands at the
-	// tail.
+	// The last non-empty assistant message. If no block survives conversion and at
+	// least one is thinking we cannot replay (another provider's, or ours cut off
+	// before its signature), the
+	// placeholder below leaves it as the conversation's tail, the API rejects it,
+	// and Claude Code retries forever (#248). That turn is dropped instead. Empty
+	// turns are skipped here because the loop drops them as aborted.
 	let lastAssistantIdx = -1;
 	for (let i = messages.length - 1; i >= 0; i--) {
 		if (messages[i].role !== "assistant" || !(Array.isArray(messages[i].content) ? messages[i].content.length : 0)) continue;

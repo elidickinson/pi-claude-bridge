@@ -7,21 +7,21 @@ import { createSession, deleteSession, getSessionPath, type AssistantRecord } fr
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname } from "path";
-import { PROVIDER_ID, messageContentToText } from "./convert.js";
+import { PROVIDER_ID, messageContentToText, visibleReply } from "./convert.js";
 import { QueryProcess } from "./query-process.js";
-import { readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
+import { anchorStateAt, readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
 import { debugLogPath, diagLogPath } from "./log-paths.js";
 import { applyLongContext, buildModels, claudeCodeModelId, extraModelsFromJson, extraUsageByChoice, type LongContextSettings } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { digestMessage } from "./message-digests.js";
-import { compareHistory, copyRecording, importHistory, LiveRecording, visibleReply, type Recording, type SessionState } from "./session-sync.js";
+import { compareHistory, copyRecording, importHistory, LiveRecording, type Recording, type SessionState } from "./session-sync.js";
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
 import { claudeCodeSettings, globalConfigPath, loadConfig, loadModelsJson, modelsJsonPath, settingSources, type Config } from "./config.js";
-import { collectCarriedAttachments } from "./attachments.js";
+import { collectCarriedAttachments, normalizeAnchors } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
 import { forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, summarySessionFor } from "./session-cwd.js";
@@ -637,11 +637,18 @@ function syncSharedSession(
 	const mayInline = lastPrior !== undefined && lastPrior.role !== "assistant";
 	// A stdin resume after a recorded hidden reply would replay CC's retry prompt.
 	let stdinAfterHiddenReply = false;
+	let missingAnchor = false;
+	let transcript: ReturnType<typeof readTranscript> | undefined;
 	if (state && compared.equal && !mayInline) {
 		let recordedTail = priors.length - 1;
 		while (recordedTail >= 0 && state.uuids[recordedTail] === null) recordedTail--;
-		const priorTail = priors[recordedTail];
-		stdinAfterHiddenReply = priorTail?.role === "assistant" && !visibleReply(priorTail.content);
+		// Judge the record CC loads, not pi's message: after a max-tokens
+		// continuation pi merges a visible reply whose tail record CC drops.
+		if (priors[recordedTail]?.role === "assistant") {
+			const anchor = anchorStateAt(state, state.uuids[recordedTail]);
+			stdinAfterHiddenReply = anchor !== "visible";
+			missingAnchor = anchor === "absent";
+		}
 	}
 	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
 		: cwdChanged ? 5
@@ -650,9 +657,17 @@ function syncSharedSession(
 	// and a fork's resumeSessionAt suppresses interrupted-prompt resume (#274).
 	const writeInlinePrefix = mayInline && (row === 4 || row === 6);
 	if (writeInlinePrefix) row = compared.cutCount ? 7 : 5;
-	const reason = writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
+	let cut: ReturnType<typeof resolveRecordingCut>;
+	if (row === 6 || row === 7) {
+		transcript ??= readTranscript(state!);
+		cut = resolveRecordingCut(transcript, state!, compared.cutCount);
+	}
+	// The cut names a record CC would drop on load: resume nothing of this file.
+	const hiddenCut = (row === 6 || row === 7) && !cut;
+	if (hiddenCut) row = 5;
+	const reason = hiddenCut ? (missingAnchor ? "missing-anchor" : "hidden-cut") : writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
 		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
-		: row === 4 ? "equal-digests" : compared.equal ? (state.dirtyTail ? "dirty-tail" : "stdin-after-hidden-reply") : "history-difference";
+		: row === 4 ? "equal-digests" : compared.equal ? (state.dirtyTail ? "dirty-tail" : missingAnchor ? "missing-anchor" : "stdin-after-hidden-reply") : "history-difference";
 	const decision = (path: string, after: string) => {
 		traceStrict("decision", {
 			callId: traceCallId, piSessionId: piSessionId ?? null, row, path, reason,
@@ -672,25 +687,35 @@ function syncSharedSession(
 	let recorded: Recording;
 	let prefix: ReturnType<typeof readTranscript> = [];
 	let parentUuid: string | undefined;
-	if (row === 6 || row === 7) {
-		const transcript = readTranscript(state!);
-		const cut = resolveRecordingCut(transcript, state!, compared.cutCount);
+	// CC's context records (environment, model, session_context, date, ...) hold
+	// the old prompt's rendered text, so they are carried only when the model,
+	// system prompt and cwd are unchanged and the messages still match the old
+	// transcript: row 5 with equal history (hidden cut, dirty tail) and the
+	// unchanged suffix of a row 7 prefix-write. A cwd change is excluded because
+	// the environment record embeds the old cwd.
+	const contextCarry = Boolean(state && state.model === modelId && !promptChanged && !cwdChanged);
+	if (cut) {
 		recorded = prefixRecording(state!, compared.cutCount);
 		if (row === 6) {
 			decision("fork", targetSessionId);
 			return { sessionId: state!.ccSessionId, targetSessionId, created: true, forkAt: cut.uuid, recorded, state };
 		}
 		const rest = priors.slice(compared.cutCount);
-		const replaced = transcript.slice(cut.index + 1);
-		const suffix = importHistory(session, rest, customToolNameToSdk, collectCarriedAttachments(replaced), recordedToolResults(replaced, state!.digests, rest));
+		const replaced = transcript!.slice(cut.index + 1);
+		const carried = collectCarriedAttachments(replaced, { context: contextCarry });
+		const suffixAnchors = contextCarry ? normalizeAnchors(replaced, state!.uuids.slice(compared.cutCount, compared.commonPrefix)) : undefined;
+		const suffix = importHistory(session, rest, customToolNameToSdk, carried, recordedToolResults(replaced, state!.digests, rest), suffixAnchors);
 		recorded = { digests: [...recorded.digests, ...suffix.digests], uuids: [...recorded.uuids, ...suffix.uuids], cuttable: [...recorded.cuttable, ...suffix.cuttable] };
-		prefix = transcript.slice(0, cut.index + 1);
+		prefix = transcript!.slice(0, cut.index + 1);
 		parentUuid = cut.uuid;
 	} else {
-		// Nothing is kept, but the old transcript's @file expansions and tool results
-		// still belong to messages pi kept unchanged.
-		const transcript = state ? readTranscript(state) : [];
-		recorded = importHistory(session, priors, customToolNameToSdk, collectCarriedAttachments(transcript), recordedToolResults(transcript, state?.digests ?? [], priors));
+		// Nothing is kept, but the old transcript's @file expansions, context
+		// records and tool results still belong to messages pi kept unchanged.
+		transcript ??= state ? readTranscript(state) : [];
+		const carryContext = contextCarry && compared.equal;
+		const carried = collectCarriedAttachments(transcript, { context: carryContext });
+		const anchors = carryContext ? normalizeAnchors(transcript, state?.uuids ?? []) : undefined;
+		recorded = importHistory(session, priors, customToolNameToSdk, carried, recordedToolResults(transcript, state?.digests ?? [], priors), anchors);
 	}
 	// History repair can move results ahead of a steer or drop an unmatched
 	// result. Decide from the records CC will read, not the last pi message.
@@ -1108,10 +1133,14 @@ function recordAssistantEmission(c: QueryContext): void {
 function completeAssistantRecording(c: QueryContext, step: AssistantStep): void {
 	if (!step.emitted) return;
 	const parts = step.emitted.ids.map((id) => c.assistantSteps.get(id));
-	const last = parts.at(-1);
-	if (parts.every((part) => part?.uuid) && last?.uuid
+	if (parts.every((part) => part?.uuid)
 		&& digestMessage({ ...step.emitted.template, content: parts.flatMap((part) => part!.content) }) === step.emitted.digest) {
-		c.recording.completeAssistant(step.emitted.index, last.uuid);
+		// A max-tokens continuation is its own API message; CC drops it on load
+		// when it holds nothing visible, so anchor at the last part CC keeps. With
+		// none the whole reply is hidden, its slot non-cuttable, and its anchor
+		// marks only where it ends: sync rebuilds rather than resume there.
+		const anchor = [...parts].reverse().find((part) => visibleReply(part!.content)) ?? parts.at(-1)!;
+		c.recording.completeAssistant(step.emitted.index, anchor.uuid!);
 	} else debug(`recording gap: emitted assistant is not fully covered by completed SDK messages (${step.emitted.ids.join(",")})`);
 }
 
