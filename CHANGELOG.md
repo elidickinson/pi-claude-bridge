@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Fix: a tool call whose input is not valid JSON no longer ends the turn (#307)** — pi refuses to run it, and the model gets Claude Code's error and retries, as in Claude Code. Calls rejected by permission rules and hooks still end the turn.
+
 ## 0.13.4 — 2026-12-22
 
 - **Add: 1M context for Opus 5.6 and Sonnet 5.6 (#334)** — Request `[1m]` explicitly so Claude Code no longer limits these models to 200K in the bridge. Thanks @jacargentina and @williamleong.

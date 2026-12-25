@@ -1,16 +1,18 @@
 // Real SDK and Claude Code against a local API stub (issue #218): Claude Code
-// rejects a tool call itself (a permissions.deny rule, a PreToolUse hook, input
-// that is not JSON) without calling the bridge's MCP handler. A call rejected
-// before pi is handed it fails the turn, so pi runs none of its calls; one
-// rejected during or after pi's execution also fails, and the next prompt
-// carries pi's result, not CC's rejection. A served name in the wrong case is
-// not a rejection: it never reaches pi, and CC retries under the served name.
+// rejects a tool call itself (a permissions.deny rule, a PreToolUse hook) without
+// calling the bridge's MCP handler. A call rejected before pi is handed it fails
+// the turn, so pi runs none of its calls; one rejected during or after pi's
+// execution also fails, and the next prompt carries pi's result, not CC's
+// rejection. Two cases go on in the same turn: input that is not JSON, which pi
+// refuses to run and the model writes again (#307), and a served name in the
+// wrong case, which never reaches pi and CC retries under the served name.
 import { it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import { toJsonEvent } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/json-event.js";
 process.env.CLAUDE_BRIDGE_DEBUG = "1";
 const mod = await import("../src/index.js");
@@ -94,8 +96,8 @@ function session(sid, settings, responses) {
 	/** One provider call. Its events are read only once it ended, the way pi's
 	 *  JSON mode reads a queue it fell behind on: each toolcall_start has to still
 	 *  index a tool call in the final message. */
-	const call = async () => {
-		const stream = provider.streamSimple(model, { messages: history, tools }, { sessionId: sid });
+	const call = async (options) => {
+		const stream = provider.streamSimple(model, { messages: history, tools }, { sessionId: sid, ...options });
 		const message = await settle(stream.result());
 		for await (const event of stream) {
 			if (event.type === "toolcall_start") toJsonEvent({ type: "message_update", assistantMessageEvent: event, message: event.partial });
@@ -104,9 +106,10 @@ function session(sid, settings, responses) {
 		return message;
 	};
 	const resultText = `probe ran for ${sid}`;
-	const returnResults = (message) => {
+	const returnResults = (message, refused = []) => {
 		for (const b of message.content.filter((b) => b.type === "toolCall")) {
-			history.push({ role: "toolResult", toolCallId: b.id, toolName: b.name, content: [{ type: "text", text: resultText }], isError: false, timestamp: 1 });
+			const error = refused.find((r) => r.id === b.id)?.text;
+			history.push({ role: "toolResult", toolCallId: b.id, toolName: b.name, content: [{ type: "text", text: error ?? resultText }], isError: error !== undefined, timestamp: 1 });
 		}
 	};
 	/** One more prompt completes; returns the request body it sent. */
@@ -148,11 +151,62 @@ it("a rejected call with a valid sibling leaves no unanswered tool calls in the 
 	assert.deepEqual([...pending], [], "the next request contains unanswered tool calls");
 });
 
-it("input that is not JSON fails the turn before pi runs any of the message's calls", { timeout: 60_000 }, async () => {
-	const s = session("pi-bad-json", {}, [[{ name: "probe", json: '{"path": "C:\\pi\\x"}' }, { name: "fast" }]]);
-	const message = await s.call();
-	assert.equal(message.stopReason, "error");
-	assert.match(message.errorMessage, /"probe" before pi started running it.*InputValidationError/);
+const badJson = { name: "probe", json: '{"path": 7 + 1}' };
+/** What pi does with the calls of a message: validation refuses some, the rest run. */
+function runCalls(s, message) {
+	const refused = message.content.filter((b) => b.type === "toolCall").flatMap((b) => {
+		try { validateToolArguments(tools.find((t) => t.name === b.name), b); return []; }
+		catch (error) { return [{ id: b.id, text: error.message }]; }
+	});
+	s.returnResults(message, refused);
+	return refused.map((r) => r.id);
+}
+
+it("input that is not JSON is not run by pi, and the model's retry goes on in the same turn", { timeout: 60_000 }, async () => {
+	const s = session("pi-bad-json", {}, [[badJson], [{ name: "probe", json: '{"path": "8"}' }]]);
+	const first = await s.call();
+	assert.equal(first.stopReason, "toolUse");
+	const [bad] = first.content.filter((b) => b.type === "toolCall");
+	assert.deepEqual(runCalls(s, first), [bad.id]);
+	const retry = await s.call();
+	assert.equal(retry.stopReason, "toolUse");
+	assert.deepEqual(retry.content.filter((b) => b.type === "toolCall").map((b) => [b.arguments, b.argumentsError]), [[{ path: "8" }, undefined]]);
+	assert.ok(bodies.at(-1).includes("InputValidationError"), "the model did not get Claude Code's error");
+	assert.deepEqual(runCalls(s, retry), []);
+	assert.equal((await s.call()).stopReason, "stop");
+	await s.nextPrompt();
+	const syncs = readFileSync(process.env.CLAUDE_BRIDGE_DEBUG_PATH, "utf8").match(/syncResult: path=\S+(?=.*piSession=pi-bad-json$)/gm);
+	assert.equal(syncs.at(-1), "syncResult: path=reuse", "the turn was not recorded for reuse");
+	assert.equal(warnings.length, 0);
+});
+
+it("a valid sibling of a call with input that is not JSON still runs", { timeout: 60_000 }, async () => {
+	const s = session("pi-bad-json-batch", {}, [[badJson, { name: "fast" }]]);
+	const first = await s.call();
+	assert.equal(first.stopReason, "toolUse");
+	const [bad] = first.content.filter((b) => b.type === "toolCall");
+	assert.deepEqual(runCalls(s, first), [bad.id]);
+	assert.equal((await s.call()).stopReason, "stop");
+	assert.ok(bodies.at(-1).includes(s.resultText), "pi's result for the sibling is missing");
+	assert.ok(bodies.at(-1).includes("InputValidationError"), "the model did not get Claude Code's error");
+	await s.nextPrompt();
+});
+
+it("a new prompt after input that is not JSON does not wait for the abandoned turn", { timeout: 60_000 }, async () => {
+	const s = session("pi-bad-json-ended", {}, [[badJson]]);
+	runCalls(s, await s.call());
+	await s.nextPrompt();
+});
+
+it("aborting while pi answers input that is not JSON ends the query", { timeout: 60_000 }, async () => {
+	const s = session("pi-bad-json-abort", {}, [[badJson]]);
+	const abort = new AbortController();
+	const first = await s.call({ signal: abort.signal });
+	const [{ id }] = first.content.filter((b) => b.type === "toolCall");
+	await logged(new RegExp(`consumeQuery: unparsed input \\[${id}\\] → waiting`));
+	abort.abort();
+	runCalls(s, first);
+	assert.equal((await s.call({ signal: abort.signal })).stopReason, "stop");
 	await s.nextPrompt();
 });
 
