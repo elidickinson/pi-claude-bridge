@@ -74,6 +74,9 @@ export class QueryContext {
 	/** tool_use ids Claude Code called our MCP handler for. A result for a call pi
 	 *  got that is not in here is one Claude Code rejected itself. */
 	dispatchedToolCalls = new Set<string>();
+	/** tool_use ids whose input was not JSON. Claude Code answers these itself and
+	 *  goes on with the query. */
+	unparsedToolCalls = new Set<string>();
 	/** Streaming-input handle for the active query — how steers reach CC mid-turn. */
 	promptStream: PromptStream | null = null;
 	/** Steers written or awaiting a write, not yet incorporated into a turn. */

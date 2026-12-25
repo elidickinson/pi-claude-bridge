@@ -851,6 +851,16 @@ function mapToolArgs(
 	return result;
 }
 
+/** Claude Code wraps tool input that is not JSON as `{ __unparsedToolInput: { raw } }`,
+ *  answers the call with an InputValidationError itself and lets the model retry.
+ *  argumentsError makes pi answer its copy with an error too, without running it. */
+function markUnparsedInput(block: any, c: QueryContext): void {
+	const unparsed = block.arguments.__unparsedToolInput;
+	if (!unparsed) return;
+	block.argumentsError = `Claude Code could not parse the input as JSON\n\nReceived arguments:\n${unparsed.raw}`;
+	c.unparsedToolCalls.add(block.id);
+}
+
 // --- Query state ---
 // QueryContext lives in query-state.js so tests can import it without
 // activating the extension.
@@ -930,6 +940,18 @@ function resolveMcpTools(context: Context): {
 	return { mcpTools, customToolNameToSdk, customToolNameToPi };
 }
 
+/** pi's result for a tool call, whichever of the two arrives first. */
+function awaitPiResult(c: QueryContext, toolCallId: string, toolName: string, waiter: string): Promise<McpResult> {
+	const queued = c.pendingResults.get(toolCallId);
+	if (queued) {
+		c.pendingResults.delete(toolCallId);
+		debug(`${waiter}: ${toolName} [${toolCallId}] → resolved from queue (${c.pendingResults.size} remaining)`);
+		return Promise.resolve(queued);
+	}
+	debug(`${waiter}: ${toolName} [${toolCallId}] → waiting`);
+	return new Promise((resolve) => c.pendingToolCalls.set(toolCallId, { toolName, resolve }));
+}
+
 // Creates an MCP server that bridges pi tools to the SDK. Each tool handler
 // blocks on a Promise until pi delivers the tool result via streamSimple.
 // Handlers receive their toolCallId from Claude's tools/call _meta, so results
@@ -948,16 +970,7 @@ function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, 
 		inputSchema: tool.parameters,
 		handler: async (toolCallId: string) => {
 			queryCtx.dispatchedToolCalls.add(toolCallId);
-			if (queryCtx.pendingResults.has(toolCallId)) {
-				const result = queryCtx.pendingResults.get(toolCallId)!;
-				queryCtx.pendingResults.delete(toolCallId);
-				debug(`mcp handler: ${tool.name} [${toolCallId}] → resolved from queue (${queryCtx.pendingResults.size} remaining)`);
-				return result;
-			}
-			debug(`mcp handler: ${tool.name} [${toolCallId}] → waiting`);
-			return new Promise<McpResult>((resolve) => {
-				queryCtx.pendingToolCalls.set(toolCallId, { toolName: tool.name, resolve });
-			});
+			return awaitPiResult(queryCtx, toolCallId, tool.name, "mcp handler");
 		},
 	}));
 	return { [MCP_SERVER_NAME]: createToolServer(MCP_SERVER_NAME, mcpTools) };
@@ -1170,8 +1183,9 @@ function tapRecording(message: SDKMessage, names: Map<string, string>, c: QueryC
 		if ("isReplay" in message && message.isReplay === true) incorporate(c, message.uuid);
 		// A result CC wrote for a call it never dispatched (it rejected it) is not
 		// pi's result: pi's slot stays open and the next sync writes the one pi holds.
+		// Unparsed input is the exception: the query goes on, and both hold an error.
 		if (Array.isArray(message.message.content)) for (const block of message.message.content) {
-			if (block.type === "tool_result" && c.dispatchedToolCalls.has(block.tool_use_id)) c.recording.result(block.tool_use_id, message.uuid);
+			if (block.type === "tool_result" && (c.dispatchedToolCalls.has(block.tool_use_id) || c.unparsedToolCalls.has(block.tool_use_id))) c.recording.result(block.tool_use_id, message.uuid);
 		}
 	}
 	if (message.type !== "assistant" || message.parent_tool_use_id !== null || message.message.model === "<synthetic>" || message.aborted) return;
@@ -1305,8 +1319,10 @@ function processStreamEvent(
 			// can change its arguments without changing the recorded step.
 			const finished = c.assistantSteps.get(c.turnStreamMessageId!)?.content
 				.find((b): b is Extract<typeof b, { type: "toolCall" }> => b.type === "toolCall" && b.id === block.id);
-			if (finished) block.arguments = { ...finished.arguments };
-			else {
+			if (finished) {
+				block.arguments = { ...finished.arguments };
+				markUnparsedInput(block, c);
+			} else {
 				debug(`WARNING: Claude Code's finished tool_use ${block.id} did not arrive before content_block_stop; keeping the streamed arguments`);
 				if (argStream?.text) {
 					const { arguments: parsed, argumentsError } = argStream.finish();
@@ -1472,6 +1488,7 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 			});
 			const idx = c.turnBlocks.length - 1;
 			const toolBlock = c.turnBlocks[idx];
+			markUnparsedInput(toolBlock, c);
 			c.currentPiStream?.push({ type: "toolcall_start", contentIndex: idx, partial: c.turnOutput });
 			c.currentPiStream?.push({ type: "toolcall_end", contentIndex: idx, toolCall: toolBlock as any, partial: c.turnOutput });
 		} else {
@@ -1489,12 +1506,13 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 const rejectedToolCalls = new Map<string | null, { toolCallId: string; error: string }>();
 
 /** Claude Code's own tool_result for a call of the current message that never
- *  reached our MCP handler: CC rejected it (a permission rule, a hook, input
- *  that is not JSON). Never matches an unserved tool name (pi never gets that
- *  id) or what CC writes for a dispatched call on interrupt. */
+ *  reached our MCP handler: CC rejected it (a permission rule, a hook). Never
+ *  matches an unserved tool name (pi never gets that id), input that is not JSON
+ *  (pi does not run it, and the model retries) or what CC writes for a dispatched
+ *  call on interrupt. */
 function toolCallRejection(message: SDKMessage, c: QueryContext): { toolCallId: string; describe: (when: string) => string } | undefined {
 	if (message.type !== "user" || message.parent_tool_use_id !== null || !Array.isArray(message.message.content)) return undefined;
-	const block = message.message.content.find((b) => b.type === "tool_result" && c.turnToolCallIds.includes(b.tool_use_id) && !c.dispatchedToolCalls.has(b.tool_use_id));
+	const block = message.message.content.find((b) => b.type === "tool_result" && c.turnToolCallIds.includes(b.tool_use_id) && !c.dispatchedToolCalls.has(b.tool_use_id) && !c.unparsedToolCalls.has(b.tool_use_id));
 	if (block?.type !== "tool_result") return undefined;
 	const id = block.tool_use_id;
 	const call = [...c.assistantSteps.values()].flatMap((step) => step.content).find((b) => b.type === "toolCall" && b.id === id);
@@ -1527,6 +1545,16 @@ async function consumeQuery(
 		const recordStreamPath = process.env.CLAUDE_BRIDGE_RECORD_STREAM;
 		if (recordStreamPath) appendFileSync(recordStreamPath, `${JSON.stringify(message)}\n`);
 		if (wasAborted() || queryCtx.discarded) break;
+		// No MCP handler holds CC back on a call whose input it could not parse: it
+		// asks the model again at once. Wait here until pi has answered its copy and
+		// opened the stream that retry belongs to.
+		if (!queryCtx.currentPiStream) {
+			const unparsed = queryCtx.turnToolCallIds.filter((id) => queryCtx.unparsedToolCalls.has(id));
+			if (unparsed.length) {
+				await Promise.all(unparsed.map((id) => awaitPiResult(queryCtx, id, "unparsed input", "consumeQuery")));
+				if (wasAborted() || queryCtx.discarded) break;
+			}
+		}
 		const rejection = toolCallRejection(message, queryCtx);
 		if (rejection) {
 			// Stop CC even if pi already returned its result: CC could retry a tool
