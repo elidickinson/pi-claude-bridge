@@ -6,7 +6,7 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import { QueryProcess } from "../src/query-process.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSession, openSession } from "cc-session-io";
+import { createSession, getSessionPath, openSession } from "cc-session-io";
 import { importHistory, LiveRecording } from "../src/session-sync.js";
 import { digestMessages } from "../src/message-digests.js";
 import { readTranscript, resolveCut, resolveRecordingCut } from "../src/session-transcript.js";
@@ -49,6 +49,17 @@ it("row6 forks a real history prefix at its attachment run, with a pre-minted fr
 	assert.equal(synced.created, true);
 	assert.deepEqual(synced.recorded.digests, digestMessages(history.slice(0, 2)));
 	assert.deepEqual(readFileSync(session.jsonlPath), before);
+});
+
+it("labels every record it writes as SDK, so /resume skips the file", () => {
+	const labels = (id) => readFileSync(getSessionPath(id, root, process.env.CLAUDE_CONFIG_DIR), "utf8").trim().split("\n")
+		.map((line) => JSON.parse(line).entrypoint).filter(Boolean);
+	const history = [user("first"), say("answer"), user("second"), say("later")];
+	seed(history); // seed() saves with cc-session-io's own `cli` label, as an older bridge did
+	const prefixed = sync([...history.slice(0, 2), user("changed"), say("other")]);
+	assert.deepEqual([...new Set(labels(prefixed.targetSessionId))], ["sdk-ts"]);
+	const rebuilt = __test.syncSharedSession([...history, user("next")], root, new Map(), "opus", "pi", undefined, "");
+	assert.deepEqual([...new Set(labels(rebuilt.targetSessionId))], ["sdk-ts"]);
 });
 
 it("row7 retains parallel siblings in its file and the native SDK request", { timeout: 30_000 }, async () => {

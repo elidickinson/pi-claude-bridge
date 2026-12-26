@@ -9,7 +9,7 @@ import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from 
 import { dirname } from "path";
 import { PROVIDER_ID, messageContentToText, visibleReply } from "./convert.js";
 import { QueryProcess } from "./query-process.js";
-import { anchorStateAt, readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
+import { anchorStateAt, labelAsSdk, readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
 import { debugLogPath, diagLogPath } from "./log-paths.js";
 import { applyLongContext, buildModels, claudeCodeModelId, extraUsageByChoice, type LongContextSettings } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
@@ -722,7 +722,10 @@ function syncSharedSession(
 		const tail = [...prefix, ...session.records].reverse().find((r) => r.type === "user" || (r.type === "assistant" && visibleReply((r as AssistantRecord).message.content)));
 		if (tail?.type === "user") inlinePromptUuid = session.addUserMessage(inlinePrompt);
 	}
-	if (!parentUuid) session.save();
+	if (!parentUuid) {
+		labelAsSdk(session.records);
+		session.save();
+	}
 	const records = parentUuid ? savePrefixSession(session, prefix, parentUuid) : session.records.length;
 	if (records) verifyWrittenSession(session.jsonlPath, targetSessionId, records, cwd);
 	decision(row === 7 ? "prefix-write" : records ? "rebuild" : "clean-start", targetSessionId);

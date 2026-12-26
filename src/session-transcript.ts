@@ -155,12 +155,21 @@ export function recordedToolResults(records: readonly RecordEntry[], recordedDig
 	return results;
 }
 
+/** cc-session-io stamps its records `cli`, the label of a session typed in the
+ * terminal, so Claude Code's /resume lists every file the bridge writes. Use the
+ * SDK's own label: these records come from a program. */
+export function labelAsSdk(records: readonly JsonlRecord[]): void {
+	for (const record of records as readonly { entrypoint?: string }[]) if (record.entrypoint === "cli") record.entrypoint = "sdk-ts";
+}
+
 /** The suffix was emitted independently, so link its first root to the kept
  * boundary without changing sibling parents. */
 export function savePrefixSession(session: Session, prefix: readonly JsonlRecord[], parentUuid: string): number {
 	// A copied checkpoint can make Claude Code resume another branch and skip the suffix (#297).
 	const kept = prefix.filter((record) => record.type !== "last-prompt").map((record) => ({ ...record, sessionId: session.sessionId }));
 	const suffix = session.records.map((record, index) => index === 0 ? { ...record, parentUuid } : record);
+	labelAsSdk(kept); // a file from an older bridge still says `cli`
+	labelAsSdk(suffix);
 	mkdirSync(dirname(session.jsonlPath), { recursive: true });
 	writeFileSync(session.jsonlPath, [...kept, ...suffix].map((record) => JSON.stringify(record) + "\n").join(""), { flag: "wx" });
 	return kept.length + suffix.length;
