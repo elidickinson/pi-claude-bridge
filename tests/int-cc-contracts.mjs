@@ -150,6 +150,36 @@ test("tools/call names the bare tool, not the mcp__server__tool alias", { timeou
 	assert.deepEqual(calls.map((c) => c.name), ["alpha"]);
 });
 
+test("applyFlagSettings changes the effort of a running query from its next request", { timeout: 120_000 }, async () => {
+	// applyEffort calls this before it delivers a tool result. Hook input reports the
+	// effort CC applied to the request that made the call.
+	const efforts = [];
+	const server = new McpServer({ name: "custom-tools", version: "1.0.0" }, { capabilities: { tools: {} } });
+	server.server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [noArgTool("alpha"), noArgTool("beta")] }));
+	let q;
+	server.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+		if (request.params.name === "alpha") await q.applyFlagSettings({ effortLevel: "high" });
+		return { content: [{ type: "text", text: "ok" }] };
+	});
+	q = query({
+		prompt: (async function* () {
+			yield { type: "user", message: { role: "user", content: "Call the alpha tool. After its result arrives, call the beta tool. Then say done." }, parent_tool_use_id: null };
+			await new Promise((r) => setTimeout(r, 60_000).unref());
+		})(),
+		options: providerOptions({
+			effort: "low",
+			mcpServers: { "custom-tools": { type: "sdk", name: "custom-tools", instance: server } },
+			hooks: { PreToolUse: [{ hooks: [async (input) => { efforts.push([input.tool_name, input.effort?.level]); return {}; }] }] },
+		}),
+	});
+	try {
+		for await (const message of q) if (message.type === "result") break;
+	} finally {
+		q.close();
+	}
+	assert.deepEqual(efforts, [["mcp__custom-tools__alpha", "low"], ["mcp__custom-tools__beta", "high"]]);
+});
+
 // --- `tools: []` and the unserved-tool premise ---
 
 test("tools: [] exposes no builtin tools — only what we serve over MCP", { timeout: 60_000 }, async () => {

@@ -1693,6 +1693,19 @@ function steerBlocks(messages: Context["messages"]): ContentBlockParam[] | null 
 	return text ? [{ type: "text", text }] : null;
 }
 
+/** Move a parked query to the effort pi asks for now. Claude Code reads it for its
+ *  next API request, so this must settle before the tool result releases that request.
+ *  A failure keeps the old effort; the tool result still has to be delivered. */
+async function applyEffort(c: QueryContext, effort: EffortLevel): Promise<void> {
+	try {
+		await (c.activeQuery as ReturnType<typeof query>).applyFlagSettings({ effortLevel: effort });
+		debug(`provider: effort ${c.effort ?? "default"} -> ${effort} mid-query`);
+		c.effort = effort;
+	} catch (error) {
+		debug(`provider: effort change to ${effort} failed, keeping ${c.effort ?? "default"}:`, error);
+	}
+}
+
 /** Releases this turn's tool results to their MCP handlers, after first pushing
  *  any steer to CC.
  *
@@ -1925,7 +1938,11 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// Delivery is async because the steer must reach CC's stdin *before* the
 		// tool result does — see deliverToolResults. Detached so the provider
 		// still returns its stream synchronously.
-		void deliverToolResults(resultCtx, allResults, steer, context.messages.length, context.messages);
+		const effort = effortForReasoning(model, options?.reasoning);
+		if (effort && effort !== resultCtx.effort) {
+			const c = resultCtx;
+			void applyEffort(c, effort).then(() => deliverToolResults(c, allResults, steer, context.messages.length, context.messages));
+		} else void deliverToolResults(resultCtx, allResults, steer, context.messages.length, context.messages);
 		return stream;
 	}
 
@@ -2074,6 +2091,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		const strictMcpConfigEnabled = providerSettings.strictMcpConfig !== false;
 
 		const effort = effortForReasoning(model, options?.reasoning);
+		queryCtx.effort = effort;
 		const thinking = thinkingForReasoning(model, options?.reasoning);
 
 		const extraArgs: Record<string, string | null> = { "replay-user-messages": null };

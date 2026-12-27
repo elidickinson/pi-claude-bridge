@@ -6,6 +6,7 @@
 //
 // Extracted from index.ts so tests can import without activating the extension.
 
+import type { EffortLevel } from "@anthropic-ai/claude-agent-sdk";
 import type { AssistantMessage, AssistantMessageEventStream, Model, SimpleStreamOptions, ToolCallArgumentsStream } from "@earendil-works/pi-ai";
 import type { McpResult } from "./extract-tool-results.js";
 import type { PromptStream } from "./prompt-stream.js";
@@ -74,6 +75,8 @@ export class QueryContext {
 	/** tool_use ids Claude Code called our MCP handler for. A result for a call pi
 	 *  got that is not in here is one Claude Code rejected itself. */
 	dispatchedToolCalls = new Set<string>();
+	/** Effort Claude Code runs this query at; undefined when it uses its own default. */
+	effort: EffortLevel | undefined;
 	/** Streaming-input handle for the active query — how steers reach CC mid-turn. */
 	promptStream: PromptStream | null = null;
 	/** Steers written or awaiting a write, not yet incorporated into a turn. */
