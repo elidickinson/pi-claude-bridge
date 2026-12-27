@@ -27,6 +27,51 @@ export type RateLimitInfo = {
 	unifiedWindows?: Record<string, UsageWindow | undefined>;
 };
 
+export type RateLimitRejection = Pick<RateLimitInfo, "rateLimitType" | "resetsAt">;
+
+// Claude Code's own auto-continue skips resets further out and resumes 30-90 s after one.
+export const USAGE_RESET_MAX_WAIT_MS = 24 * 60 * 60 * 1000;
+export const USAGE_RESET_WAITS = 3;
+const USAGE_RESET_MIN_DELAY_MS = 30_000;
+const USAGE_RESET_JITTER_MS = 60_000;
+// Re-check wall clock in slices so laptop sleep does not stall a wait past the reset.
+const SLEEP_SLICE_MS = 60_000;
+
+export function usageResetResumeAt(
+	rejection: RateLimitRejection | undefined,
+	now = Date.now(),
+	random = Math.random,
+): number | undefined {
+	const resetsAt = rejection?.resetsAt;
+	if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || resetsAt <= 0) return undefined;
+	const resetMs = resetsAt * 1000;
+	if (resetMs - now > USAGE_RESET_MAX_WAIT_MS) return undefined;
+	return Math.max(resetMs, now) + USAGE_RESET_MIN_DELAY_MS + Math.floor(random() * USAGE_RESET_JITTER_MS);
+}
+
+export function sleepUntil(targetMs: number, signal: AbortSignal | undefined): Promise<boolean> {
+	if (signal?.aborted) return Promise.resolve(false);
+	if (targetMs <= Date.now()) return Promise.resolve(true);
+	return new Promise((resolve) => {
+		let timer: ReturnType<typeof setTimeout>;
+		const onAbort = () => {
+			clearTimeout(timer);
+			resolve(false);
+		};
+		const schedule = () => {
+			const remaining = targetMs - Date.now();
+			if (remaining <= 0) {
+				signal?.removeEventListener("abort", onAbort);
+				resolve(true);
+				return;
+			}
+			timer = setTimeout(schedule, Math.min(remaining, SLEEP_SLICE_MS));
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+		schedule();
+	});
+}
+
 /** Always 200: a "rejected" status can still be served from overage, so only the status header says so. */
 export function rateLimitResponse(info: RateLimitInfo): ProviderResponse {
 	const headers: Record<string, string> = {};
