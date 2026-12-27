@@ -200,6 +200,14 @@ describe("actual import recording", () => {
 		const { session } = seed(priors);
 		assert.equal(sync([...priors, user("next")]).sessionId, session.sessionId);
 	});
+	it("a reply whose only text is a Claude Code placeholder is never cuttable (#311)", () => {
+		for (const text of ["(no content)", " [Empty text removed] "]) {
+			const priors = [user("hi"), assistant([{ type: "thinking", thinking: "t", thinkingSignature: "sig" }, { type: "text", text }])];
+			const { recorded } = imported(priors);
+			assert.deepEqual(recorded.cuttable, [true, false], text);
+			assert.equal(compareHistory(priors, { ...recorded, cuttable: [true, true] }).cutCount, 1, "a saved cuttable placeholder reply is skipped");
+		}
+	});
 	it("empty text emits a placeholder, unlike no content", () => {
 		const { session, recorded } = imported([assistant([]), say("")]);
 		assert.notEqual(recorded.digests[0], recorded.digests[1]);

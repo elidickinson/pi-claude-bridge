@@ -16,6 +16,22 @@ node diag/context-size.mjs --compare  # diff latest pro-* vs max-* JSON
 
 Raw JSON + MD per run save to `.test-output/context-size/` (gitignored).
 
+## Opus and Sonnet 5.6 (#334)
+
+On 2026-12-22, SDK 0.3.321 (bundled Claude Code 2.1.321) reported these
+windows with subscription OAuth on both Max and Pro with Extra Usage off
+(`overageStatus: "rejected"`, `overageDisabledReason: "org_level_disabled"`).
+
+| Model | Bare | `[1m]` |
+| --- | ---: | ---: |
+| `claude-opus-5-6` | 200,000 | 1,000,000 |
+| `claude-sonnet-5-6` | 200,000 | 1,000,000 |
+
+The probe now uses the bridge's child environment, including
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. Earlier runs below did not.
+Without that setting a bare ID can report 1M even when the bridge gets 200K.
+Both models fall under [Claude Code's default 1M policy](https://code.claude.com/docs/en/model-config#extended-context).
+
 ## Environment
 
 - Claude Agent SDK `@anthropic-ai/claude-agent-sdk` 0.2.141 (bundled Claude Code 2.1.141)

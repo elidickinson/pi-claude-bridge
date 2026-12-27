@@ -629,6 +629,61 @@ test("resumeSessionAt + forkSession keeps the cut UUIDs and leaves the ancestor 
 	}
 });
 
+test("CC drops assistant records with no visible block on load, so they are no resume point (#311)", { timeout: 120_000 }, async () => {
+	// src/convert.ts visibleReply mirrors CC's AQs: thinking and placeholder
+	// text are not visible, and a record survives only through a visible sibling
+	// sharing its message.id. The bridge never anchors at a dropped record.
+	const requests = [];
+	const api = await stubApi(requests);
+	const cwd = mkdtempSync(join(tmpdir(), "cc-hidden-records-"));
+	const source = createSession({ projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR, model: MODEL });
+	const thinking = (text) => ({ type: "thinking", thinking: text, signature: "sig" });
+	const ids = {
+		prompt: source.addUserMessage("Remember PROMPT-MARK."),
+		sibling: source.addAssistantMessage([thinking("SIBLING-THINKING")]),
+		visible: source.addAssistantMessage([{ type: "text", text: "VISIBLE-TEXT" }]),
+		next: source.addUserMessage("Remember NEXT-MARK."),
+		placeholder: source.addAssistantMessage([thinking("PLACEHOLDER-THINKING"), { type: "text", text: "(no content)" }]),
+		empty: source.addAssistantMessage([{ type: "text", text: "[Empty text removed]" }]),
+		last: source.addUserMessage("Remember LAST-MARK."),
+		tail: source.addAssistantMessage([thinking("TAIL-THINKING")]),
+	};
+	source.save();
+	// The visible record and its thinking-only sibling share one API message id.
+	const records = readFileSync(source.jsonlPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+	const shared = records.find((r) => r.uuid === ids.visible).message.id;
+	writeFileSync(source.jsonlPath, records.map((r) => JSON.stringify(r.uuid === ids.sibling ? { ...r, message: { ...r.message, id: shared } } : r) + "\n").join(""));
+	const options = providerOptions({
+		cwd, maxTurns: 1, resume: source.sessionId, forkSession: true,
+		env: { ...process.env, ANTHROPIC_BASE_URL: api.url, ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
+	});
+	const kept = (init) => {
+		const fork = openSession({ sessionId: init.session_id, projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR });
+		return Object.keys(ids).filter((name) => fork.records.some((r) => r.uuid === ids[name]));
+	};
+	try {
+		const plain = await collect(query({ prompt: "Reply OK to PLAIN-RESUME.", options }));
+		assert.equal(plain.result?.subtype, "success", JSON.stringify(plain.result));
+		assert.deepEqual(kept(plain.init), ["prompt", "sibling", "visible", "next", "last"], "CC changed which records it drops on load; revisit visibleReply");
+		const sent = JSON.stringify(requests.at(-1).messages);
+		for (const text of ["SIBLING-THINKING", "VISIBLE-TEXT", "LAST-MARK"]) assert.ok(sent.includes(text), text);
+		for (const text of ["PLACEHOLDER-THINKING", "TAIL-THINKING"]) assert.ok(!sent.includes(text), text);
+		for (const [at, expected] of [["sibling", ["prompt", "sibling"]], ["visible", ["prompt", "sibling", "visible"]]]) {
+			const forked = await collect(query({ prompt: `Reply OK at ${at}.`, options: { ...options, resumeSessionAt: ids[at] } }));
+			assert.equal(forked.result?.subtype, "success", `${at}: ${JSON.stringify(forked.result)}`);
+			assert.deepEqual(kept(forked.init), expected, at);
+		}
+		for (const at of ["placeholder", "empty", "tail"]) {
+			await assert.rejects(collect(query({ prompt: `Reply OK at ${at}.`, options: { ...options, resumeSessionAt: ids[at] } })),
+				new RegExp(`No message found with message.uuid of: ${ids[at]}`), `CC now resumes at a ${at} record; the bridge could anchor there`);
+		}
+	} finally {
+		api.close();
+		rmSync(getProjectDir(cwd, process.env.CLAUDE_CONFIG_DIR), { recursive: true, force: true });
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
 test("a truncating fork preserves parallel results outside the leaf's parent path", { timeout: 120_000 }, async () => {
 	const requests = [];
 	const api = await stubApi(requests, { toolCallsFirst: ["mcp__custom-tools__alpha", "mcp__custom-tools__beta"] });

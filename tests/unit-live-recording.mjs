@@ -178,6 +178,35 @@ it("a turn's opener CC never replays is recorded at that turn's first output", a
 	assert.equal(c.recording.recorded.uuids.length, 4);
 });
 
+it("a max-tokens continuation CC drops on load is not the anchor; the last visible part is (#311)", async () => {
+	const c = new QueryContext();
+	const prompt = user("prompt");
+	c.recording.users([prompt], 0, "prompt", true);
+	c.resetTurnState(model);
+	const stream = c.currentPiStream = createAssistantMessageEventStream();
+	const ev = (event) => ({ type: "stream_event", parent_tool_use_id: null, event });
+	const part = (id, block, delta) => [
+		ev({ type: "message_start", message: { id } }),
+		ev({ type: "content_block_start", index: 0, content_block: { type: block, [block]: "" } }),
+		ev({ type: "content_block_delta", index: 0, delta }),
+		ev({ type: "content_block_stop", index: 0 }),
+		ev({ type: "message_delta", delta: { stop_reason: "max_tokens" } }),
+		ev({ type: "message_stop" }),
+	];
+	await consume(c, [
+		...part("msg_text", "text", { type: "text_delta", text: "visible" }),
+		{ type: "assistant", parent_tool_use_id: null, uuid: "text-record", message: { id: "msg_text", model: model.id, content: [{ type: "text", text: "visible" }] } },
+		...part("msg_more", "thinking", { type: "thinking_delta", thinking: "ran out" }),
+		{ type: "assistant", parent_tool_use_id: null, uuid: "thinking-record", message: { id: "msg_more", model: model.id, content: [{ type: "thinking", thinking: "ran out", signature: "" }] } },
+	]);
+	__test.finalizeCurrentStream(c);
+	const output = await stream.result();
+	assert.deepEqual(output.content.map((b) => b.type), ["text", "thinking"]);
+	assert.deepEqual(c.recording.recorded.digests, digestMessages([prompt, output]));
+	assert.deepEqual(c.recording.recorded.uuids, ["prompt", "text-record"]);
+	assert.deepEqual(c.recording.recorded.cuttable, [true, true]);
+});
+
 it("result-only fallback output leaves an explicit live gap and cannot plain-resume hidden output", () => {
 	const c = new QueryContext();
 	c.recording.users([user("prompt")], 0, "prompt", true);
