@@ -429,7 +429,8 @@ async function runIsolatedSummary(
 			prompt: promptText,
 			options: {
 				cwd,
-				env: traceQueryStart(traceQueryId, { kind: "isolated-summary", callId: traceCallId, model: cliModel }, ccChildEnv(options?.env)),
+				env: traceQueryStart(traceQueryId, { kind: "isolated-summary", callId: traceCallId, model: cliModel },
+					ccChildEnv({ ...options?.env, DISABLE_PROMPT_CACHING: "1" })),
 				// User settings as on the provider path (auth via env/apiKeyHelper, model
 				// routing), but no customizations: this is a one-off call with the caller's own
 				// prompt. --safe-mode drops CLAUDE.md, skills, plugins, hooks and custom output
