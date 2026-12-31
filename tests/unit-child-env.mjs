@@ -64,7 +64,7 @@ describe("Claude Code child environment", () => {
 		assert.throws(() => __test.ccChildEnv({ home: "/elsewhere" }, config), /home/);
 	});
 
-	it("passes the request's env to the isolated summary query", async () => {
+	it("passes the request's env and disables prompt caching in the isolated summary query", async () => {
 		const launches = [];
 		__test.setQuery(({ options }) => {
 			launches.push(options);
@@ -76,9 +76,10 @@ describe("Claude Code child environment", () => {
 		try {
 			const model = { id: "claude-haiku-4-5", api: "claude-bridge", provider: "claude-bridge", reasoning: false, input: ["text"], contextWindow: 200_000, maxTokens: 64_000 };
 			const context = { systemPrompt: "Summarize.", messages: [{ role: "user", content: [{ type: "text", text: "go" }], timestamp: 0 }] };
-			const result = await __test.isolatedStreamFn(model, context, { cacheRetention: "none", env: { HTTPS_PROXY: "http://proxy" } }).result();
+			const result = await __test.isolatedStreamFn(model, context, { cacheRetention: "none", env: { HTTPS_PROXY: "http://proxy", DISABLE_PROMPT_CACHING: "0" } }).result();
 			assert.equal(result.stopReason, "stop", result.errorMessage);
 			assert.equal(launches[0].env.HTTPS_PROXY, "http://proxy");
+			assert.equal(launches[0].env.DISABLE_PROMPT_CACHING, "1");
 		} finally {
 			__test.setQuery(null);
 		}
