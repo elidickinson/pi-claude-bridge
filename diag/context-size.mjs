@@ -14,6 +14,7 @@
 // Each turn is a tiny "reply yes" prompt; some combos may error or spend metered
 // credits — both are useful signal. Results save to .test-output/context-size/.
 
+import { tsImport } from "tsx/esm/api";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { mkdirSync, writeFileSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,11 +22,12 @@ import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdtempSync, rmSync } from "node:fs";
 
+const { ccChildEnv } = await tsImport("../src/cc-child.ts", import.meta.url);
 const DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const OUTDIR = join(DIR, ".test-output", "context-size");
 mkdirSync(OUTDIR, { recursive: true });
 
-const MODELS = ["claude-mythos-5-2", "claude-mythos-5-1", "claude-fable-5-2", "claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-fable-5", "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-4-5"];
+const MODELS = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-mythos-5-2", "claude-mythos-5-1", "claude-fable-5-2", "claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-fable-5", "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-4-5"];
 const VARIANTS = ["bare", "1m"];
 const PER_CALL_MS = 120_000;
 const PROMPT = 'Reply with just the word "yes".';
@@ -56,6 +58,7 @@ async function probe(requestedId) {
 			options: {
 				cwd,
 				model: requestedId,
+				env: ccChildEnv(),
 				settingSources: [],
 				tools: [],
 				strictMcpConfig: true,

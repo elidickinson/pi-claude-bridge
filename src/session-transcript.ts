@@ -5,7 +5,7 @@ import { getSessionPath, parseJsonl, type JsonlRecord, type Session, type ToolRe
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Message as PiMessage } from "@earendil-works/pi-ai";
-import { sanitizeToolId } from "./convert.js";
+import { sanitizeToolId, visibleReply } from "./convert.js";
 import { digestMessage } from "./message-digests.js";
 import { validateRecording, type Recording, type SessionState } from "./session-sync.js";
 
@@ -27,9 +27,18 @@ export function readTranscript(state: Pick<SessionState, "ccSessionId" | "cwd">)
 	return records.filter((r) => !AUDIT.has(r.type)) as RecordEntry[];
 }
 
-/** -1 when absent: a record by its own uuid or a steer's queued_command source_uuid. */
+/** -1 when absent: a record by its own uuid or a steer's queued_command source_uuid.
+ * CC sends each block of a multi-block record (a non-streaming retry's reply) to
+ * the SDK as its own message, under the record's uuid with the last 12 hex digits
+ * replaced by the block index. */
 function findBoundary(records: readonly RecordEntry[], uuid: string): number {
-	return records.findIndex((r) => r.uuid === uuid || (r.type === "attachment" && r.attachment?.type === "queued_command" && r.attachment.source_uuid === uuid));
+	const exact = records.findIndex((r) => r.uuid === uuid || (r.type === "attachment" && r.attachment?.type === "queued_command" && r.attachment.source_uuid === uuid));
+	if (exact >= 0) return exact;
+	const block = Number.parseInt(uuid.slice(24), 16);
+	return records.findIndex((r) => {
+		const content = (r as { message?: { content?: unknown } }).message?.content;
+		return r.uuid?.startsWith(uuid.slice(0, 24)) && Array.isArray(content) && content.length > block;
+	});
 }
 
 function boundaryIndex(records: readonly RecordEntry[], uuid: string | null): number {
@@ -37,6 +46,37 @@ function boundaryIndex(records: readonly RecordEntry[], uuid: string | null): nu
 	const index = findBoundary(records, uuid);
 	if (index < 0) throw new Error(`Session boundary ${uuid} is absent from the transcript`);
 	return index;
+}
+
+/** An assistant record CC drops on load. */
+function hidden(record: RecordEntry): boolean {
+	const content = (record as { message?: { content?: unknown } }).message?.content;
+	return record.type === "assistant" && !(Array.isArray(content) && visibleReply(content));
+}
+
+/** Whether the record an anchor names is gone from the file, one CC drops on
+ *  load, or kept. Reuse and resume judge the record itself, so the caller
+ *  rebuilds unless it is visible. */
+function anchorState(records: readonly RecordEntry[], uuid: string | null): "absent" | "hidden" | "visible" {
+	const index = uuid ? findBoundary(records, uuid) : -1;
+	return index < 0 ? "absent" : hidden(records[index]) ? "hidden" : "visible";
+}
+
+/** anchorState without parsing the whole transcript: read only the anchor's
+ *  line when it is a record uuid, else fall back to block-index lookup. */
+export function anchorStateAt(state: Pick<SessionState, "ccSessionId" | "cwd">, uuid: string | null): "absent" | "hidden" | "visible" {
+	if (!uuid) return "absent";
+	const text = readFileSync(getSessionPath(state.ccSessionId, state.cwd, process.env.CLAUDE_CONFIG_DIR), "utf8");
+	const needle = `"uuid":"${uuid}"`;
+	for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + needle.length)) {
+		const start = text.lastIndexOf("\n", at) + 1;
+		const end = text.indexOf("\n", at);
+		try {
+			const record = JSON.parse(text.slice(start, end < 0 ? undefined : end)) as RecordEntry;
+			if (record.uuid === uuid && !AUDIT.has(record.type)) return hidden(record) ? "hidden" : "visible";
+		} catch (error) { if (!(error instanceof SyntaxError)) throw error; } // a torn final line
+	}
+	return anchorState(readTranscript(state), uuid);
 }
 
 export function resolveCut(records: readonly RecordEntry[], uuid: string | null): { uuid: string; index: number } {
@@ -51,25 +91,38 @@ export function resolveCut(records: readonly RecordEntry[], uuid: string | null)
 	}
 	let resolved = records[index].uuid!;
 	if (!path.has(resolved)) throw new Error(`Cut boundary ${resolved} is not on the primary parent chain`);
+	// Guards a possible latent bug (#327, shape not seen in real transcripts): a second
+	// attachment on the same prompt is a sibling, not a child, so keep it in the cut. Only
+	// a record on the primary chain moves the uuid the suffix links to. Attachments only;
+	// an off-path `system` record there is metadata, not cut content.
+	const kept = new Set([resolved]);
 	let end = index;
 	for (let i = index + 1; i < records.length; i++) {
 		const record = records[i];
 		if (record.type === "user" || record.type === "assistant" || record.attachment?.type === "queued_command") break;
-		if (chainEntry(record) && path.has(record.uuid!) && record.parentUuid === resolved) {
-			resolved = record.uuid!;
+		if (chainEntry(record) && record.type === "attachment" && record.parentUuid !== null && kept.has(record.parentUuid)) {
+			kept.add(record.uuid!);
 			end = i;
+			if (path.has(record.uuid!)) resolved = record.uuid!;
 		}
 	}
 	return { uuid: resolved, index: end };
 }
 
 /** Live result/replay order can differ from disk order. Retain all anchors
- * of the logical prefix, not just the last slot's own UUID. */
-export function resolveRecordingCut(records: readonly RecordEntry[], recorded: Recording, count: number): { uuid: string; index: number } {
+ * of the logical prefix, not just the last slot's own UUID. Undefined when the
+ * cut would name a record CC drops on load: the caller must rebuild. */
+export function resolveRecordingCut(records: readonly RecordEntry[], recorded: Recording, count: number): { uuid: string; index: number } | undefined {
 	validateRecording(recorded);
 	if (!count || count > recorded.digests.length || !recorded.cuttable[count - 1]) throw new Error(`Invalid session cut count ${count}`);
-	const retained = recorded.uuids.slice(0, count).filter((uuid): uuid is string => uuid !== null);
-	const index = Math.max(...retained.map((uuid) => boundaryIndex(records, uuid)));
+	// An anchor can name a record CC dropped when it wrote this file (#311). An
+	// earlier one cannot be inside the cut, and a missing cut record means the
+	// file CC would load no longer holds the prefix: rebuild.
+	const retained = recorded.uuids.slice(0, count - 1).filter((uuid): uuid is string => uuid !== null);
+	const cutIndex = findBoundary(records, recorded.uuids[count - 1]);
+	if (cutIndex < 0) return undefined;
+	const index = Math.max(cutIndex, ...retained.map((uuid) => findBoundary(records, uuid)));
+	if (hidden(records[index])) return undefined;
 	const cut = resolveCut(records, records[index].uuid!);
 	// A later anchor absent from the file (a torn final append) cannot be inside the cut.
 	for (const uuid of recorded.uuids.slice(count)) {

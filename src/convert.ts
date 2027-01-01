@@ -7,6 +7,17 @@ import { MCP_TOOL_PREFIX } from "./skills.js";
 
 export const PROVIDER_ID = "claude-bridge";
 
+/** Text Claude Code treats as empty: its own placeholders (2.1.321: qf, oRt). */
+const PLACEHOLDER_TEXT = new Set(["", "(no content)", "[Empty text removed]"]);
+
+/** Claude Code drops an assistant record with no block its AQs counts visible
+ * when it loads a transcript, so the bridge never cuts or resumes at one: a
+ * block is visible unless it is thinking or placeholder text. Takes pi's
+ * blocks or Claude Code's. */
+export function visibleReply(blocks: readonly { type: string; text?: string }[]): boolean {
+	return blocks.some((b) => b.type !== "thinking" && b.type !== "redacted_thinking" && (b.type !== "text" || !PLACEHOLDER_TEXT.has((b.text ?? "").trim())));
+}
+
 export function sanitizeToolId(id: string, cache: Map<string, string>): string {
 	const existing = cache.get(id);
 	if (existing) return existing;
@@ -104,6 +115,18 @@ export function convertPiMessages(
 		sources.set(message, [index]);
 	};
 	const sanitizedIds = new Map();
+	// The last non-empty assistant message. If no block survives conversion and at
+	// least one is thinking we cannot replay (another provider's, or ours cut off
+	// before its signature), the
+	// placeholder below leaves it as the conversation's tail, the API rejects it,
+	// and Claude Code retries forever (#248). That turn is dropped instead. Empty
+	// turns are skipped here because the loop drops them as aborted.
+	let lastAssistantIdx = -1;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (messages[i].role !== "assistant" || !(Array.isArray(messages[i].content) ? messages[i].content.length : 0)) continue;
+		lastAssistantIdx = i;
+		break;
+	}
 	// The user message collecting this assistant turn's tool results, if one has
 	// been emitted yet, and the index of the assistant message it belongs to. Both
 	// are cleared at every assistant message — see the toolResult branch.
@@ -163,8 +186,15 @@ export function convertPiMessages(
 			if (!content.length) continue;
 			// Blocks were present but every one was filtered — content really was
 			// dropped here, so keep the slot and say so. Empty content is rejected by
-			// the API, and dropping the message would break tool pairing.
-			if (!blocks.length) blocks.push({ type: "text", text: "[incompatible content omitted]" });
+			// the API, and dropping the message would break tool pairing. The
+			// exception is the conversation's tail holding a thinking block we cannot
+			// replay (see lastAssistantIdx above): there the slot itself is what 400s,
+			// and it holds nothing worth keeping.
+			if (!blocks.length) {
+				if (piIndex === lastAssistantIdx && content.some((block) =>
+					block.type === "thinking" && !(msg.provider === PROVIDER_ID && block.thinkingSignature))) continue;
+				blocks.push({ type: "text", text: "[incompatible content omitted]" });
+			}
 			turnResults = null;
 			turnAssistantIdx = anthropicMessages.length;
 			append({ role: "assistant", content: blocks } as SessionMessage, piIndex);
