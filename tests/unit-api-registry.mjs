@@ -117,6 +117,18 @@ it("a direct call's prompt reaches the model literally, not as the user's own sl
 	}
 });
 
+it("a direct call's image reaches the API, and the one-turn query still ends", { timeout: 120_000 }, async () => {
+	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+	const message = { role: "user", content: [{ type: "text", text: "what is in the image?" }, { type: "image", data: png, mimeType: "image/png" }], timestamp: 1 };
+	const output = await complete(model, { systemPrompt: "Answer briefly.", messages: [message] });
+	assert.equal(output.stopReason, "stop", output.errorMessage);
+	assert.deepEqual(output.content.filter((b) => b.type === "text").map((b) => b.text), ["REGISTRY-OK"]);
+	// Claude Code may append its own messages after the prompt; find the prompt's user message.
+	const sent = JSON.parse(bodies.at(-1)).messages.filter((m) => m.role === "user").flatMap((m) => (Array.isArray(m.content) ? m.content : []));
+	assert.ok(sent.some((b) => b.type === "image" && b.source?.data === png), "image block sent to the API");
+	assert.ok(sent.some((b) => b.type === "text" && b.text.includes("what is in the image?")));
+});
+
 it("an already-aborted direct call ends aborted without launching Claude Code", async () => {
 	const launched = launches.length;
 	const output = await complete(model, { messages: [user("hi")] }, { signal: AbortSignal.abort() });
@@ -173,7 +185,7 @@ it("a call with tools or history fails on the stream instead of reaching Claude 
 	const withHistory = await complete(model, { messages: [user("hi"), { role: "assistant", content: [{ type: "text", text: "yo" }], provider: model.provider, timestamp: 1 }, user("again")] });
 	for (const output of [withTools, withHistory]) {
 		assert.equal(output.stopReason, "error");
-		assert.match(output.errorMessage, /single text user message with no tools/);
+		assert.match(output.errorMessage, /single user message with no tools/);
 	}
 	assert.equal(launches.length, launched);
 });
