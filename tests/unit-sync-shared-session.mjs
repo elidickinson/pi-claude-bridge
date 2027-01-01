@@ -55,6 +55,14 @@ describe("digest session decisions", () => {
 		assert.equal(synced.sessionId, session.sessionId);
 		assert.deepEqual(readFileSync(session.jsonlPath), before);
 	});
+	it("rewrites a hidden tail when a visible reply rules out inline delivery", () => {
+		const hidden = assistant([{ type: "thinking", thinking: "silent", thinkingSignature: "sig" }]);
+		const priors = [user("hi"), say("hello"), hidden];
+		const { session } = seed(priors);
+		const synced = __test.syncSharedSession([...priors, user("next")], cwd, new Map(), "sonnet", "pi", undefined, "", "next");
+		assert.notEqual(synced.sessionId, session.sessionId);
+		assert.equal(synced.inlinePromptUuid, undefined);
+	});
 	for (const [name, rewrite] of [
 		["same-count rewrite", [user("redacted"), say("hello")]],
 		["same-count replacement/removal", [say("hello"), say("replacement")]],
@@ -192,6 +200,14 @@ describe("actual import recording", () => {
 		const { session } = seed(priors);
 		assert.equal(sync([...priors, user("next")]).sessionId, session.sessionId);
 	});
+	it("a reply whose only text is a Claude Code placeholder is never cuttable (#311)", () => {
+		for (const text of ["(no content)", " [Empty text removed] "]) {
+			const priors = [user("hi"), assistant([{ type: "thinking", thinking: "t", thinkingSignature: "sig" }, { type: "text", text }])];
+			const { recorded } = imported(priors);
+			assert.deepEqual(recorded.cuttable, [true, false], text);
+			assert.equal(compareHistory(priors, { ...recorded, cuttable: [true, true] }).cutCount, 1, "a saved cuttable placeholder reply is skipped");
+		}
+	});
 	it("empty text emits a placeholder, unlike no content", () => {
 		const { session, recorded } = imported([assistant([]), say("")]);
 		assert.notEqual(recorded.digests[0], recorded.digests[1]);
@@ -227,7 +243,7 @@ describe("actual import recording", () => {
 		live.assistant(digestMessages([say("continuation")])[0], [], "live-assistant");
 		assert.deepEqual(live.recorded.cuttable, [true, false, true], "a new nonempty assistant starts a fresh logical batch");
 		const continued = [...priors, result("X")];
-		assert.deepEqual(compareHistory(digestMessages(continued), recorded), { commonPrefix: 2, cutCount: 1, equal: false });
+		assert.deepEqual(compareHistory(continued, recorded), { commonPrefix: 2, cutCount: 1, equal: false });
 		// The future prefix-write path must convert from that cut, retaining the
 		// assistant alongside its real result instead of dropping an orphan.
 		const suffix = imported(continued.slice(1)).session;
@@ -238,7 +254,7 @@ describe("actual import recording", () => {
 		const priors = [user("hi"), calls("X", "Y"), result("X"), assistant([])];
 		const { recorded } = imported(priors);
 		assert.deepEqual(recorded.cuttable, [true, false, false, false]);
-		assert.equal(compareHistory(digestMessages([...priors, result("Y")]), recorded).cutCount, 1);
+		assert.equal(compareHistory([...priors, result("Y")], recorded).cutCount, 1);
 	});
 	for (const stopReason of ["aborted", "error"]) it(`a ${stopReason} tool call does not poison later imported or live batches`, () => {
 		const history = [user("first"), { ...calls("X"), stopReason }, user("second"), say("second answer"), user("third"), calls("Z"), result("Z"), say("third answer")];
@@ -258,13 +274,13 @@ describe("actual import recording", () => {
 		assert.deepEqual(live.recorded.cuttable.slice(2), [false, true, true, false, true, true]);
 		const tail = imported(history.slice(0, 2)).recorded;
 		assert.deepEqual(tail.cuttable, [true, false], "an interrupted tail still needs its real result");
-		assert.equal(compareHistory(digestMessages([...history.slice(0, 2), result("X")]), tail).cutCount, 1);
+		assert.equal(compareHistory([...history.slice(0, 2), result("X")], tail).cutCount, 1);
 		assert.deepEqual(tail.cuttable, imported([history[0], { ...history[1], stopReason: "toolUse" }]).recorded.cuttable, "cut safety never depends on metadata-only stopReason");
 	});
 	it("comparison selects the preceding valid cut when the prefix ends in omissions", () => {
 		const messages = [user("hi"), assistant([]), assistant([])];
 		const { recorded } = imported(messages);
-		assert.deepEqual(compareHistory(digestMessages(messages), recorded), { commonPrefix: 3, cutCount: 1, equal: true });
+		assert.deepEqual(compareHistory(messages, recorded), { commonPrefix: 3, cutCount: 1, equal: true });
 	});
 	it("rejects absent/misaligned arrays and invalid nullable boundaries", () => {
 		for (const state of [{}, { digests: [], uuids: [] }, { digests: ["d"], uuids: [], cuttable: [] }, { digests: ["d"], uuids: [null], cuttable: [true] }, { digests: ["d"], uuids: [""], cuttable: [false] }]) assert.throws(() => compareHistory([], state));

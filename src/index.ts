@@ -3,25 +3,25 @@ import { getModels, registerApiProvider } from "@earendil-works/pi-ai/compat";
 import { isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { query, type EffortLevel, type SDKMessage, type SettingSource, type ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
-import { createSession, deleteSession, getSessionPath } from "cc-session-io";
+import { createSession, deleteSession, getSessionPath, type AssistantRecord } from "cc-session-io";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname } from "path";
-import { PROVIDER_ID, messageContentToText } from "./convert.js";
+import { PROVIDER_ID, messageContentToText, visibleReply } from "./convert.js";
 import { QueryProcess } from "./query-process.js";
-import { readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
+import { anchorStateAt, readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
 import { debugLogPath, diagLogPath } from "./log-paths.js";
 import { applyLongContext, buildModels, claudeCodeModelId, extraUsageByChoice, type LongContextSettings } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
-import { digestMessage, digestMessages } from "./message-digests.js";
+import { digestMessage } from "./message-digests.js";
 import { compareHistory, copyRecording, importHistory, LiveRecording, type Recording, type SessionState } from "./session-sync.js";
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
-import { claudeCodeSettings, globalConfigPath, loadConfig, type Config } from "./config.js";
-import { collectCarriedAttachments } from "./attachments.js";
+import { claudeCodeSettings, globalConfigPath, loadConfig, settingSources, type Config } from "./config.js";
+import { collectCarriedAttachments, normalizeAnchors } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
 import { forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, summarySessionFor } from "./session-cwd.js";
@@ -444,7 +444,7 @@ async function runIsolatedSummary(
 				extraArgs: { "safe-mode": null, "disable-slash-commands": null },
 				tools: [],
 				strictMcpConfig: true,
-				settingSources: ["user"] as SettingSource[],
+				settingSources: settingSources(providerSettings) as SettingSource[],
 				skills: [],
 				persistSession: false,
 				systemPrompt: context.systemPrompt,
@@ -620,7 +620,7 @@ function syncSharedSession(
 	const before = state;
 	const history = nonSystemMessages(messages);
 	const priors = history.slice(0, turnStart(history));
-	const compared = state ? compareHistory(digestMessages(priors), state) : { commonPrefix: 0, cutCount: 0, equal: false };
+	const compared = state ? compareHistory(priors, state) : { commonPrefix: 0, cutCount: 0, equal: false };
 	let missingFile = false;
 	if (state) {
 		try { statSync(getSessionPath(state.ccSessionId, state.cwd, process.env.CLAUDE_CONFIG_DIR)); }
@@ -636,18 +636,41 @@ function syncSharedSession(
 	const cwdChanged = Boolean(state && safeRealpath(state.cwd) !== safeRealpath(cwd));
 	const promptChanged = Boolean(state && state.promptDigest !== promptDigest);
 	if (promptChanged) debug(`sync: system prompt changed; importing pi history ${sessionTag(piSessionId)}`);
+	const lastPrior = inlinePrompt === undefined ? undefined : [...priors].reverse().find((m) => m.role !== "assistant" || visibleReply(m.content));
+	const mayInline = lastPrior !== undefined && lastPrior.role !== "assistant";
+	// A stdin resume after a recorded hidden reply would replay CC's retry prompt.
+	let stdinAfterHiddenReply = false;
+	let missingAnchor = false;
+	let transcript: ReturnType<typeof readTranscript> | undefined;
+	if (state && compared.equal && !mayInline) {
+		let recordedTail = priors.length - 1;
+		while (recordedTail >= 0 && state.uuids[recordedTail] === null) recordedTail--;
+		// Judge the record CC loads, not pi's message: after a max-tokens
+		// continuation pi merges a visible reply whose tail record CC drops.
+		if (priors[recordedTail]?.role === "assistant") {
+			const anchor = anchorStateAt(state, state.uuids[recordedTail]);
+			stdinAfterHiddenReply = anchor !== "visible";
+			missingAnchor = anchor === "absent";
+		}
+	}
 	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
 		: cwdChanged ? 5
-		: compared.equal && !state.dirtyTail ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
-	const lastPrior = inlinePrompt === undefined ? undefined : [...priors].reverse().find((m) => m.role !== "assistant" || m.content.length > 0);
-	const mayInline = lastPrior !== undefined && lastPrior.role !== "assistant";
+		: compared.equal && !state.dirtyTail && !stdinAfterHiddenReply ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
 	// An inline prompt needs a fresh file: reuse may include a later CC reply,
 	// and a fork's resumeSessionAt suppresses interrupted-prompt resume (#274).
 	const writeInlinePrefix = mayInline && (row === 4 || row === 6);
 	if (writeInlinePrefix) row = compared.cutCount ? 7 : 5;
-	const reason = writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
+	let cut: ReturnType<typeof resolveRecordingCut>;
+	if (row === 6 || row === 7) {
+		transcript ??= readTranscript(state!);
+		cut = resolveRecordingCut(transcript, state!, compared.cutCount);
+	}
+	// The cut names a record CC would drop on load: resume nothing of this file.
+	const hiddenCut = (row === 6 || row === 7) && !cut;
+	if (hiddenCut) row = 5;
+	const reason = hiddenCut ? (missingAnchor ? "missing-anchor" : "hidden-cut") : writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
 		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
-		: row === 4 ? "equal-digests" : state.dirtyTail && compared.equal ? "dirty-tail" : "history-difference";
+		: row === 4 ? "equal-digests" : compared.equal ? (state.dirtyTail ? "dirty-tail" : missingAnchor ? "missing-anchor" : "stdin-after-hidden-reply") : "history-difference";
 	const decision = (path: string, after: string) => {
 		traceStrict("decision", {
 			callId: traceCallId, piSessionId: piSessionId ?? null, row, path, reason,
@@ -667,31 +690,41 @@ function syncSharedSession(
 	let recorded: Recording;
 	let prefix: ReturnType<typeof readTranscript> = [];
 	let parentUuid: string | undefined;
-	if (row === 6 || row === 7) {
-		const transcript = readTranscript(state!);
-		const cut = resolveRecordingCut(transcript, state!, compared.cutCount);
+	// CC's context records (environment, model, session_context, date, ...) hold
+	// the old prompt's rendered text, so they are carried only when the model,
+	// system prompt and cwd are unchanged and the messages still match the old
+	// transcript: row 5 with equal history (hidden cut, dirty tail) and the
+	// unchanged suffix of a row 7 prefix-write. A cwd change is excluded because
+	// the environment record embeds the old cwd.
+	const contextCarry = Boolean(state && state.model === modelId && !promptChanged && !cwdChanged);
+	if (cut) {
 		recorded = prefixRecording(state!, compared.cutCount);
 		if (row === 6) {
 			decision("fork", targetSessionId);
 			return { sessionId: state!.ccSessionId, targetSessionId, created: true, forkAt: cut.uuid, recorded, state };
 		}
 		const rest = priors.slice(compared.cutCount);
-		const replaced = transcript.slice(cut.index + 1);
-		const suffix = importHistory(session, rest, customToolNameToSdk, collectCarriedAttachments(replaced), recordedToolResults(replaced, state!.digests, rest));
+		const replaced = transcript!.slice(cut.index + 1);
+		const carried = collectCarriedAttachments(replaced, { context: contextCarry });
+		const suffixAnchors = contextCarry ? normalizeAnchors(replaced, state!.uuids.slice(compared.cutCount, compared.commonPrefix)) : undefined;
+		const suffix = importHistory(session, rest, customToolNameToSdk, carried, recordedToolResults(replaced, state!.digests, rest), suffixAnchors);
 		recorded = { digests: [...recorded.digests, ...suffix.digests], uuids: [...recorded.uuids, ...suffix.uuids], cuttable: [...recorded.cuttable, ...suffix.cuttable] };
-		prefix = transcript.slice(0, cut.index + 1);
+		prefix = transcript!.slice(0, cut.index + 1);
 		parentUuid = cut.uuid;
 	} else {
-		// Nothing is kept, but the old transcript's @file expansions and tool results
-		// still belong to messages pi kept unchanged.
-		const transcript = state ? readTranscript(state) : [];
-		recorded = importHistory(session, priors, customToolNameToSdk, collectCarriedAttachments(transcript), recordedToolResults(transcript, state?.digests ?? [], priors));
+		// Nothing is kept, but the old transcript's @file expansions, context
+		// records and tool results still belong to messages pi kept unchanged.
+		transcript ??= state ? readTranscript(state) : [];
+		const carryContext = contextCarry && compared.equal;
+		const carried = collectCarriedAttachments(transcript, { context: carryContext });
+		const anchors = carryContext ? normalizeAnchors(transcript, state?.uuids ?? []) : undefined;
+		recorded = importHistory(session, priors, customToolNameToSdk, carried, recordedToolResults(transcript, state?.digests ?? [], priors), anchors);
 	}
 	// History repair can move results ahead of a steer or drop an unmatched
 	// result. Decide from the records CC will read, not the last pi message.
 	let inlinePromptUuid: string | undefined;
 	if (mayInline) {
-		const tail = [...prefix, ...session.records].reverse().find((r) => r.type === "user" || r.type === "assistant");
+		const tail = [...prefix, ...session.records].reverse().find((r) => r.type === "user" || (r.type === "assistant" && visibleReply((r as AssistantRecord).message.content)));
 		if (tail?.type === "user") inlinePromptUuid = session.addUserMessage(inlinePrompt);
 	}
 	if (!parentUuid) session.save();
@@ -751,6 +784,10 @@ export const __test = {
 	},
 	resetAskClaudeWarning() {
 		askClaudeWarningShown = false;
+	},
+	resetRateLimitWarn() {
+		rateLimitWarnings.clear();
+		warnedUnplannedOverage = false;
 	},
 	toBridgeContext,
 	isolatedStreamFn,
@@ -834,6 +871,10 @@ const activeQueryContexts = new Set<QueryContext>();
 // Whoever had the old askClaude setting on lost the tool on upgrade. Warned at most once
 // per module instance, which pi's per-session reruns of the factory below share.
 let askClaudeWarningShown = false;
+
+// Share notice dedupe across queries and sessions, but track each plan window separately.
+const rateLimitWarnings = new Map<string | undefined, { resetsAt?: number; step: number; threshold?: number }>();
+let warnedUnplannedOverage = false;
 
 /** Close every query a shutting-down pi session still holds, keeping its progress
  *  for a later resume. Scoped to that session: subagents run in the parent's
@@ -1083,7 +1124,7 @@ function recordAssistantEmission(c: QueryContext): void {
 		const digest = digestMessage(output);
 		const toolCalls = output.content.filter((b) => b.type === "toolCall").map((b) => b.id);
 		const ids = c.turnAssistantIds.length ? [...c.turnAssistantIds] : [id];
-		step.emitted = { digest, index: c.recording.assistant(digest, toolCalls, undefined, output.content.length > 0), template: { ...output, content: [] }, ids };
+		step.emitted = { digest, index: c.recording.assistant(digest, toolCalls, undefined, output.content.length > 0, !visibleReply(output.content)), template: { ...output, content: [] }, ids };
 		for (const apiId of ids) {
 			const part = c.assistantSteps.get(apiId);
 			if (part) part.emitted = step.emitted;
@@ -1095,10 +1136,14 @@ function recordAssistantEmission(c: QueryContext): void {
 function completeAssistantRecording(c: QueryContext, step: AssistantStep): void {
 	if (!step.emitted) return;
 	const parts = step.emitted.ids.map((id) => c.assistantSteps.get(id));
-	const last = parts.at(-1);
-	if (parts.every((part) => part?.uuid) && last?.uuid
+	if (parts.every((part) => part?.uuid)
 		&& digestMessage({ ...step.emitted.template, content: parts.flatMap((part) => part!.content) }) === step.emitted.digest) {
-		c.recording.completeAssistant(step.emitted.index, last.uuid);
+		// A max-tokens continuation is its own API message; CC drops it on load
+		// when it holds nothing visible, so anchor at the last part CC keeps. With
+		// none the whole reply is hidden, its slot non-cuttable, and its anchor
+		// marks only where it ends: sync rebuilds rather than resume there.
+		const anchor = [...parts].reverse().find((part) => visibleReply(part!.content)) ?? parts.at(-1)!;
+		c.recording.completeAssistant(step.emitted.index, anchor.uuid!);
 	} else debug(`recording gap: emitted assistant is not fully covered by completed SDK messages (${step.emitted.ids.join(",")})`);
 }
 
@@ -1564,7 +1609,7 @@ async function consumeQuery(
 			}
 		}
 		if (message.type === "rate_limit_event") {
-			const info = (message as any).rate_limit_info;
+			const info = message.rate_limit_info;
 			debug("consumeQuery: rate_limit_event", JSON.stringify(info).slice(0, 300));
 			if (info) queryCtx.heldRateLimit = info;
 			await reportHeldRateLimit(queryCtx, model);
@@ -1572,38 +1617,31 @@ async function consumeQuery(
 			// CC sets isUsingOverage only when a rejected plan window is served from Extra
 			// Usage; overageInUse alone means the request was billed there anyway.
 			if (info?.overageInUse === true && info.status !== "rejected" && info.isUsingOverage !== true
-				&& !extraUsageByChoice(model, longContextSettings) && !queryCtx.warnedUnplannedOverage) {
-				queryCtx.warnedUnplannedOverage = true;
+				&& !extraUsageByChoice(model, longContextSettings) && !warnedUnplannedOverage) {
+				warnedUnplannedOverage = true;
 				piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
 			}
 			if (info?.status === "rejected") {
 				// Held so the failure Claude Code sends next can be named as a rate limit.
 				queryCtx.rateLimitRejection = info;
-				// The "rate limit reached" notice below supersedes warnings; re-arm so the next
-				// window's warnings fire even if it opens straight into allowed_warning.
-				queryCtx.lastRateLimitWarnStep = null;
-				queryCtx.lastRateLimitWarnThreshold = undefined;
 				// resetsAt is Unix seconds, not milliseconds.
 				const resetsAt = info.resetsAt ? new Date(info.resetsAt * 1000).toLocaleTimeString() : undefined;
 				// isUsingOverage: the plan limit is hit but Extra Usage is serving (and billing) requests.
 				piUI?.notify(info.isUsingOverage
 					? `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — requests are now billed to Extra Usage${resetsAt ? ` until ${resetsAt}` : ""}`
 					: `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — resets at ${resetsAt ?? "unknown"}`, "warning");
-			} else if (info?.status === "allowed") {
-				// Back under the threshold (window reset) — re-arm the warning dedupe.
-				queryCtx.lastRateLimitWarnStep = null;
-				queryCtx.lastRateLimitWarnThreshold = undefined;
 			} else if (info?.status === "allowed_warning") {
-				// utilization is a fraction (0..1); allowed_warning fires once it crosses surpassedThreshold.
+				const { rateLimitType, resetsAt, surpassedThreshold: threshold } = info;
+				const previous = rateLimitWarnings.get(rateLimitType);
 				const percent = Math.round((info.utilization ?? 0) * 100);
-				// The SDK emits one event per request, so only re-notify when the level
-				// rises past a new 5% step or the threshold changes.
 				const step = Math.floor(percent / 5);
-				const rose = queryCtx.lastRateLimitWarnStep === null || step > queryCtx.lastRateLimitWarnStep;
-				if (rose || info.surpassedThreshold !== queryCtx.lastRateLimitWarnThreshold) {
-					queryCtx.lastRateLimitWarnStep = step;
-					queryCtx.lastRateLimitWarnThreshold = info.surpassedThreshold;
-					piUI?.notify(`Claude rate limit warning: ${percent}% used (${info.rateLimitType ?? ""})`, "warning");
+				// A warning can omit its reset time; keep the last known time for that limit.
+				const rolledOver = resetsAt !== undefined && previous?.resetsAt !== undefined && resetsAt !== previous.resetsAt;
+				if (!previous || rolledOver || step > previous.step || threshold !== previous.threshold) {
+					rateLimitWarnings.set(rateLimitType, { resetsAt: resetsAt ?? previous?.resetsAt, step, threshold });
+					piUI?.notify(`Claude rate limit warning: ${percent}% used (${rateLimitType ?? ""})`, "warning");
+				} else {
+					previous.resetsAt ??= resetsAt;
 				}
 			}
 			continue;
@@ -2044,6 +2082,18 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		const thinking = thinkingForReasoning(model, options?.reasoning);
 
 		const extraArgs: Record<string, string | null> = { "replay-user-messages": null };
+		// An inline resume starts during CC's startup, and can reach the API before CC
+		// reads the SDK's initialize, which registers pi's tools (#306). This flag makes
+		// CC read initialize first. The SDK only adds it itself when neither a custom
+		// spawn nor an executable is set, and we set both.
+		// This works because initialize already lists pi's tools: the SDK asks our MCP
+		// server for them and waits up to 250ms. Our tools/list handler answers
+		// synchronously, so it always makes it. If the handler ever becomes async, or
+		// CLAUDE_AGENT_SDK_DISABLE_MCP_MANIFESTS=1 is set in pi's environment, CC fetches
+		// the tools later and an inline resume can again start without them. Declaring
+		// the server up front fixed that in a probe on CC 2.1.321:
+		// --mcp-config '{"mcpServers":{"custom-tools":{"type":"sdk","name":"custom-tools"}}}'
+		if (inlinePromptUuid) extraArgs["await-initialize"] = null;
 		// Opus 4.7 defaults thinking.display to "omitted" (empty thinking text in stream).
 		// Force summarized so thinking_delta events arrive. See anthropics/claude-agent-sdk-python#830.
 		if (effort) extraArgs["thinking-display"] = "summarized";
@@ -2081,8 +2131,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			// User settings only. A repo's .claude/settings.json and settings.local.json can
 			// carry hooks, apiKeyHelper, env and plugins, and Claude Code trusts the workspace
 			// when it isn't interactive, so they would run with no prompt. ~/.claude/settings.json
-			// still loads: Bedrock/Vertex users keep env and apiKeyHelper there.
-			settingSources: ["user"] as SettingSource[],
+			// still loads by default: Bedrock/Vertex users keep env and apiKeyHelper there.
+			// `provider.userSettings: false` opts out (no hooks or plugins from it either).
+			settingSources: settingSources(providerSettings) as SettingSource[],
 			// includeGitInstructions:false drops the gitStatus block from the preset.
 			// That block is the trailing suffix of the cached system block, and a
 			// git-state transition (new file, staging, commit) rewrites it — busting

@@ -117,6 +117,7 @@ describe("tool result with no parked query", () => {
 		assert.equal(calls.length, 1, "the result carries the turn into a fresh query");
 		assert.equal(calls[0].resumed, true, "Claude Code resumes the interrupted turn instead of reading a prompt (#274)");
 		assert.equal(calls[0].options.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS, "0");
+		assert.equal(calls[0].options.extraArgs["await-initialize"], null, "CC must read initialize before resuming (#306)");
 		assert.equal(calls[0].stdinPrompts.length, 0);
 		assert.match(calls[0].prompt, /interrupted and resumed/);
 		assert.equal(replyText(reply), "answer after restart");
@@ -133,6 +134,7 @@ describe("tool result with no parked query", () => {
 				{ sessionId: "pi-alternate" }).result();
 			assert.equal(calls[0].options.pathToClaudeCodeExecutable, "/custom/claude");
 			assert.equal(calls[0].resumed, false);
+			assert.ok(!("await-initialize" in calls[0].options.extraArgs));
 			assert.equal(calls[0].stdinPrompts.length, 1);
 			assert.match(calls[0].prompt, /interrupted and resumed/);
 		} finally {
@@ -145,6 +147,7 @@ describe("tool result with no parked query", () => {
 		scripts.push({ label: "prompt", steps: [init("cc-prompt"), ...text("hi"), result("hi")] });
 		await streamSimple(model, { messages: [user("hello")], tools: [] }, { sessionId: "pi-prompt" }).result();
 		assert.equal(calls[0].resumed, false);
+		assert.ok(!("await-initialize" in calls[0].options.extraArgs));
 		assert.equal(calls[0].stdinPrompts.length, 1);
 		assert.equal(calls[0].options.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS, "1");
 	});

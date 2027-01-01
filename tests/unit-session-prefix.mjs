@@ -127,7 +127,7 @@ it("row6 forks past an uncommitted final append without touching the source", ()
 	assert.deepEqual(readFileSync(session.jsonlPath), before);
 });
 
-it("a later anchor torn from the file is outside an earlier cut, but a retained one must exist", () => {
+it("a later anchor torn from the file is outside an earlier cut; a missing cut record rebuilds", () => {
 	const history = [user("u1"), say("a1"), user("u2"), say("a2")];
 	const { session, state } = seed(history);
 	const lines = readFileSync(session.jsonlPath, "utf8").split("\n");
@@ -135,13 +135,51 @@ it("a later anchor torn from the file is outside an earlier cut, but a retained 
 	writeFileSync(session.jsonlPath, lines.slice(0, -2).join("\n") + "\n" + lines.at(-2).slice(0, 40));
 	const records = readTranscript(state);
 	assert.equal(resolveRecordingCut(records, state, 2).uuid, state.uuids[1]);
-	assert.throws(() => resolveRecordingCut(records, state, 4), /absent/);
+	assert.equal(resolveRecordingCut(records, state, 4), undefined, "a cut at a record the file does not hold rebuilds");
 	const synced = sync([history[0], history[1], user("REDACTED"), history[3]]);
 	assert.equal(synced.forkAt, undefined);
 	assert.deepEqual(synced.recorded.uuids.slice(0, 2), state.uuids.slice(0, 2));
 	const written = readFileSync(openSession({ sessionId: synced.targetSessionId, projectPath: root }).jsonlPath, "utf8");
 	assert.match(written, /REDACTED/);
 	assert.doesNotMatch(written, /"u2"/);
+});
+
+it("only the cut slot's anchor must be on disk; an absent earlier non-cuttable anchor is outside the cut (#311)", () => {
+	const { state } = seed([user("u1"), say("a1"), user("u2"), say("a2")]);
+	const records = readTranscript(state);
+	const dropped = { ...state, uuids: state.uuids.map((uuid, i) => i === 1 ? "absent-record" : uuid), cuttable: [true, false, true, true] };
+	assert.equal(resolveRecordingCut(records, dropped, 3).uuid, state.uuids[2]);
+	const cutMissing = { ...state, uuids: state.uuids.map((uuid, i) => i === 2 ? "absent-record" : uuid) };
+	assert.equal(resolveRecordingCut(records, cutMissing, 3), undefined, "a missing cut record rebuilds");
+});
+
+it("reuse falls back to a rebuild when the tail anchor is gone from the file (#311)", () => {
+	const history = [user("u1"), say("a1")];
+	const { session, state } = seed(history);
+	const tail = state.uuids[1];
+	const kept = readFileSync(session.jsonlPath, "utf8").trim().split("\n").filter((line) => JSON.parse(line).uuid !== tail);
+	writeFileSync(session.jsonlPath, kept.join("\n") + "\n");
+	const synced = sync(history);
+	assert.notEqual(synced.targetSessionId, session.sessionId, "a full import, not a reuse");
+	assert.equal(synced.sessionId, synced.targetSessionId);
+});
+
+it("a tail anchor naming a record CC drops on load rebuilds instead of reusing or forking there (#311)", () => {
+	// A max-tokens continuation: pi merges a visible reply; CC wrote a thinking-only record last.
+	const reply = assistant([{ type: "text", text: "visible" }, { type: "thinking", thinking: "ran out", thinkingSignature: "sig" }]);
+	const history = [user("u1"), reply];
+	const source = createSession({ projectPath: root, model: "sonnet" });
+	const uuids = [source.addUserMessage("u1"), source.addAssistantMessage([{ type: "text", text: "visible" }])];
+	uuids.push(source.addAssistantMessage([{ type: "thinking", thinking: "ran out", signature: "sig" }]));
+	source.save();
+	const state = { ccSessionId: source.sessionId, cwd: root, model: "sonnet", promptDigest: "", dirtyTail: false, digests: digestMessages(history), uuids: [uuids[0], uuids[2]], cuttable: [true, true] };
+	__test.setSharedSession("pi", state);
+	assert.equal(resolveRecordingCut(readTranscript(state), state, 2), undefined);
+	assert.equal(resolveRecordingCut(readTranscript(state), { ...state, uuids: [uuids[0], uuids[1]] }, 2).uuid, uuids[1]);
+	const synced = sync(history);
+	assert.notEqual(synced.targetSessionId, source.sessionId);
+	assert.equal(synced.forkAt, undefined);
+	assert.equal(synced.sessionId, synced.targetSessionId, "a full import, not a resume of the old file");
 });
 
 it("a malformed committed line fails, whether interior or final", () => {
@@ -167,6 +205,82 @@ it("c0 rewrites carry @file expansions of later unchanged prompts, for an early 
 		assert.deepEqual(rewritten.attachments.map((r) => r.attachment.filename), ["fixture"]);
 		assert.deepEqual(readFileSync(session.jsonlPath), before);
 	}
+});
+
+it("carries CC's context attachments across a row5 rebuild with equal history, dropping them when the model, prompt or cwd changes", () => {
+	const history = [user("hello"), say("hi")];
+	const otherCwd = mkdtempSync(join(tmpdir(), "prefix-session-cwd-"));
+	try {
+	const cases = [
+		["same", (messages) => __test.syncSharedSession(messages, root, new Map(), "sonnet", "pi", undefined, ""), ["environment", "model", "session_context"]],
+		["model", (messages) => __test.syncSharedSession(messages, root, new Map(), "opus", "pi", undefined, ""), []],
+		["prompt", (messages) => __test.syncSharedSession(messages, root, new Map(), "sonnet", "pi", undefined, "new-digest"), []],
+		["cwd", (messages) => __test.syncSharedSession(messages, otherCwd, new Map(), "sonnet", "pi", undefined, ""), []],
+	];
+	for (const [label, run, expected] of cases) {
+		__test.resetSharedSession();
+		const source = createSession({ projectPath: root, model: "sonnet" });
+		const userUuid = source.addUserMessage("hello");
+		const envUuid = source.addAttachment({ type: "environment", snapshot: { workingDirectory: root } }, { parentUuid: userUuid });
+		const modelUuid = source.addAttachment({ type: "model" }, { parentUuid: envUuid });
+		const sessionUuid = source.addAttachment({ type: "session_context" }, { parentUuid: modelUuid });
+		source.addAttachment({ type: "prompt_snapshot", systemPrompt: [] });
+		source.addAssistantMessage([{ type: "text", text: "hi" }]);
+		source.save();
+		const records = source.records.map((r) => r.uuid === envUuid ? { ...r, rendered: [{ content: "env-rendered" }], renderedRole: "system" }
+			: r.uuid === modelUuid ? { ...r, rendered: [{ content: "model-rendered" }], renderedRole: "system" }
+			: r.uuid === sessionUuid ? { ...r, rendered: [{ content: "context-rendered" }], renderedRole: "user" } : r);
+		writeFileSync(source.jsonlPath, records.map((r) => JSON.stringify(r) + "\n").join(""));
+		const assistantUuid = source.records.find((r) => r.type === "assistant").uuid;
+		const state = { ccSessionId: source.sessionId, cwd: root, model: "sonnet", promptDigest: "", dirtyTail: false, digests: digestMessages(history), uuids: [sessionUuid, assistantUuid], cuttable: [true, true] };
+		__test.setSharedSession("pi", state);
+		// Drop the tail record from the file so reuse is refused and the cut is hidden (row 5).
+		const kept = readFileSync(source.jsonlPath, "utf8").trim().split("\n").filter((line) => JSON.parse(line).uuid !== assistantUuid);
+		writeFileSync(source.jsonlPath, kept.join("\n") + "\n");
+		const synced = run([...history, user("next")]);
+		assert.equal(synced.forkAt, undefined);
+		const written = openSession({ sessionId: synced.targetSessionId, projectPath: label === "cwd" ? otherCwd : root });
+		assert.deepEqual(written.attachments.map((r) => r.attachment.type), expected, label);
+		if (expected.length) {
+			assert.deepEqual(written.attachments[0].rendered, [{ content: "env-rendered" }]);
+			assert.equal(written.attachments[0].renderedRole, "system");
+			assert.equal(written.attachments[2].renderedRole, "user");
+			// Environment/model/session_context chain after the first imported user message.
+			assert.equal(written.attachments[0].parentUuid, written.messages[0].uuid);
+			assert.equal(written.attachments[1].parentUuid, written.attachments[0].uuid);
+		}
+	}
+	} finally {
+		rmSync(otherCwd, { recursive: true, force: true });
+	}
+});
+
+it("row7 carries context attachments in the unchanged suffix and drops those past the common prefix", () => {
+	const history = [user("warm"), say("warm answer"), user("parallel"), assistant([tool("X")]), result("X"), say("SECRET")];
+	const source = createSession({ projectPath: root, model: "sonnet" });
+	const uuids = [
+		source.addUserMessage("warm"),
+		source.addAssistantMessage([{ type: "text", text: "warm answer" }]),
+		source.addUserMessage("parallel"),
+		source.addAssistantMessage([{ type: "tool_use", id: "X", name: "Read", input: {} }]),
+		source.addToolResults([{ toolUseId: "X", content: "value-X" }]),
+		source.addAssistantMessage([{ type: "text", text: "SECRET" }]),
+	];
+	// Context on the unchanged suffix message (slot 3) is carried; context on the
+	// changed tail (slot 5) is past the common prefix and dropped.
+	const keptEnv = source.addAttachment({ type: "environment" }, { parentUuid: uuids[3] });
+	source.addAttachment({ type: "date" }, { parentUuid: uuids[5] });
+	const records = source.records.map((r) => r.uuid === keptEnv ? { ...r, rendered: [{ content: "env" }], renderedRole: "system" } : r);
+	source.save();
+	writeFileSync(source.jsonlPath, records.map((r) => JSON.stringify(r) + "\n").join(""));
+	const state = { ccSessionId: source.sessionId, cwd: root, model: "sonnet", promptDigest: "", dirtyTail: false, digests: digestMessages(history), uuids, cuttable: [true, true, true, false, false, true] };
+	__test.setSharedSession("pi", state);
+	const synced = sync([...history.slice(0, 5), say("REDACTED TAIL")]);
+	assert.equal(synced.forkAt, undefined);
+	const written = openSession({ sessionId: synced.targetSessionId, projectPath: root });
+	assert.deepEqual(written.attachments.map((r) => r.attachment.type), ["environment"]);
+	assert.deepEqual(written.attachments[0].rendered, [{ content: "env" }]);
+	assert.equal(written.attachments[0].parentUuid, written.messages[3].uuid);
 });
 
 it("a symlinked cwd resolves the same transcript for reuse and fork, not a missing file", () => {
@@ -204,6 +318,22 @@ it("cut resolution accepts direct later-turn steer UUIDs and absorbed source_uui
 	assert.throws(() => resolveCut(records, null), /null or empty/);
 	assert.throws(() => resolveCut(records, ""), /null or empty/);
 	assert.throws(() => resolveCut(records, "missing"), /absent/);
+});
+
+it("a cut at a prompt keeps a second attachment hanging off the same parent", () => {
+	const session = createSession({ projectPath: root });
+	const prompt = session.addUserMessage("prompt");
+	session.save();
+	const record = (uuid, parentUuid, type, extra) => JSON.stringify({ type, uuid, parentUuid, sessionId: session.sessionId, timestamp: new Date().toISOString(), ...extra }) + "\n";
+	appendFileSync(session.jsonlPath,
+		record("att-on-chain", prompt, "attachment", { attachment: { type: "file", filename: "notes.md" } })
+		+ record("att-sibling", prompt, "attachment", { attachment: { type: "skill_listing", skills: [] } })
+		+ record("turn-meta", "att-on-chain", "system", { subtype: "turn_duration" })
+		+ record("reply", "att-on-chain", "assistant", { message: { role: "assistant", content: [{ type: "text", text: "answer" }] } }));
+	const records = readTranscript({ ccSessionId: session.sessionId, cwd: root });
+	const cut = resolveCut(records, prompt);
+	assert.equal(cut.uuid, "att-on-chain", "the suffix still links to a record on the primary chain");
+	assert.equal(records[cut.index].uuid, "att-sibling", "the sibling attachment stays inside the cut, and an off-path system record beside it does not");
 });
 
 
