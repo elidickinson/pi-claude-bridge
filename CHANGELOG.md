@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Fix: an extension's side call no longer rebuilds the conversation's session mid-turn** — A call made from inside a tool call with the conversation's `sessionId` (pi-advisor-flow's `ask_advisor`), carrying user messages only, no tools and not pi's prompt, was taken for a reentrant query and discarded the query parked on that tool call. Such calls are now served standalone on the isolated path, and the turn continues on its parked query.
+
 ## 0.13.4 — 2026-12-22
 
 - **Add: 1M context for Opus 5.6 and Sonnet 5.6 (#334)** — Request `[1m]` explicitly so Claude Code no longer limits these models to 200K in the bridge. Thanks @jacargentina and @williamleong.
