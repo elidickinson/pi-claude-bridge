@@ -18,7 +18,7 @@
 // Extracted from index.ts so tests can import it without activating the extension.
 
 import type { JsonlRecord, ImportAttachment } from "cc-session-io";
-import { messageContentToText, visibleReply } from "./convert.js";
+import { messageContentToText, visibleReply } from "./convert.ts";
 
 // `@file` expansions are the one thing pi genuinely never sees, so a rebuild is
 // the only chance to keep them.

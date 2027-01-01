@@ -5,9 +5,9 @@ import { getSessionPath, parseJsonl, type JsonlRecord, type Session, type ToolRe
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Message as PiMessage } from "@earendil-works/pi-ai";
-import { sanitizeToolId, visibleReply } from "./convert.js";
-import { digestMessage } from "./message-digests.js";
-import { validateRecording, type Recording, type SessionState } from "./session-sync.js";
+import { sanitizeToolId, visibleReply } from "./convert.ts";
+import { digestMessage } from "./message-digests.ts";
+import { validateRecording, type Recording, type SessionState } from "./session-sync.ts";
 
 const AUDIT = new Set(["api-request", "api-request-shape", "api-request-blob"]);
 type RecordEntry = JsonlRecord & { uuid?: string; parentUuid?: string | null; attachment?: { type: string; source_uuid?: string } };

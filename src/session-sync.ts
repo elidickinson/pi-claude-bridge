@@ -2,9 +2,9 @@
 // an intentional import omission, never an unacknowledged live message.
 import type { Message as PiMessage } from "@earendil-works/pi-ai";
 import { repairWithOrigin, type Session, type ContentBlock, type ToolResultBlock, type UserContentBlock } from "cc-session-io";
-import { convertPiMessages, visibleReply } from "./convert.js";
-import { digestMessage, digestMessages } from "./message-digests.js";
-import { placeCarriedAttachments, type CarriedAttachment } from "./attachments.js";
+import { convertPiMessages, visibleReply } from "./convert.ts";
+import { digestMessage, digestMessages } from "./message-digests.ts";
+import { placeCarriedAttachments, type CarriedAttachment } from "./attachments.ts";
 
 export interface Recording {
 	digests: string[];

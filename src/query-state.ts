@@ -7,10 +7,10 @@
 // Extracted from index.ts so tests can import without activating the extension.
 
 import type { AssistantMessage, AssistantMessageEventStream, Model, SimpleStreamOptions, ToolCallArgumentsStream } from "@earendil-works/pi-ai";
-import type { McpResult } from "./extract-tool-results.js";
-import type { PromptStream } from "./prompt-stream.js";
-import { LiveRecording } from "./session-sync.js";
-import type { RateLimitInfo } from "./rate-limit.js";
+import type { McpResult } from "./extract-tool-results.ts";
+import type { PromptStream } from "./prompt-stream.ts";
+import { LiveRecording } from "./session-sync.ts";
+import type { RateLimitInfo } from "./rate-limit.ts";
 
 export function newAssistantOutput(model: Model<any>, text: string, stopReason: AssistantMessage["stopReason"], errorMessage?: string): AssistantMessage {
 	return {

@@ -26,7 +26,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import type { McpResult } from "./extract-tool-results.js";
+import type { McpResult } from "./extract-tool-results.ts";
 
 // Claude Code stamps every tools/call with the id of the tool_use block it came
 // from. That is the only reliable way to pair a call with its result: call order
