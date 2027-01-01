@@ -4,7 +4,7 @@
 
 import { appendFileSync, mkdirSync } from "fs";
 import { dirname, join } from "path";
-import { debugLogPath } from "./log-paths.js";
+import { debugLogPath } from "./log-paths.ts";
 
 export const DEBUG = process.env.CLAUDE_BRIDGE_DEBUG === "1";
 

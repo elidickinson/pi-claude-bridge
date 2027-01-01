@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Message as PiMessage } from "@earendil-works/pi-ai";
-import { messageContentToText, PROVIDER_ID } from "./convert.js";
+import { messageContentToText, PROVIDER_ID } from "./convert.ts";
 
 function writeString(hash: ReturnType<typeof createHash>, value: string): void {
 	hash.update(`s${value.length}:`);
